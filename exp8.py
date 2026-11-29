@@ -132,8 +132,7 @@ def save_meta(names, lrs):
 
 
 def load_meta():
-    return json.json.load(open(exp_dir("exp8") / "meta.json"))
-
+    return json.load(open(exp_dir("exp8") / "meta.json"))
 
 # ======================================================================================
 # Camera Parametrisation & Optimisation

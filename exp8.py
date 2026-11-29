@@ -21,6 +21,8 @@ Metrics (computed on depth only, i.e. on the bare mesh; colours / textures are u
 Stages (python exp8_overlap_scenarios.py --stage X --out results):
     validate  unit tests of the metrics + data checks (run first)
     pairs     builds the scenario cameras of every scene (geometry only)           -> cache/exp8_pairs_XXX.pt
+              (proposals are ranked with a coarse occupancy-grid proxy, see scenario_meta.py; a camera is accepted
+              only if its RENDERED NSO / pose satisfies the scenario rule)
     opt       optimises every camera with every loss, snapshot every GIF_EVERY      -> cache/exp8_opt_XXX.pt
     metric    NSO / DCRE every METRIC_EVERY steps on a subset of cameras            -> exp8/exp8_metric.csv.gz
     analyze   one figure per scenario (NSO_min and DCRE panels), tables, tests      -> exp8/figs, exp8/*.csv
@@ -43,6 +45,7 @@ import torch
 import torch.nn.functional as Fnn
 from matplotlib.colors import to_rgb
 from PIL import Image, ImageDraw, ImageFont
+from pytorch3d.ops import sample_points_from_meshes
 from pytorch3d.renderer import MeshRasterizer, RasterizationSettings
 from pytorch3d.structures import Meshes
 from pytorch3d.utils import cameras_from_opencv_projection
@@ -53,13 +56,14 @@ from config import (CFG, IMG, LOGF_T, ROT_T, T_SCALE, TEST_SCENES, TRANS_FRAC, c
                     set_results_dir)
 from losses import LOSSES
 from optim import chosen_losses, load_best_lr
-from scene import ZNEAR, _pre_ok, _safe_bs, make_scene, render_batch, sample_gt
+from scene import MIN_MED, MIN_NEAR, ZNEAR, _safe_bs, make_scene, render_batch, sample_gt
+from scenario_meta import ProxyWorld
 from utils import cat_cams, holm, idx_cams, look_at_R, make_K, n_cams, pose_errors, to_tensor
 
 # ======================================================================================
 # Constants
 # ======================================================================================
-EXP8_VERSION = "v1"
+EXP8_VERSION = "v2"
 T_STEPS = 300                  # optimisation steps (cosine schedule over exactly these steps)
 CAL_STEPS = 500                # calibration check: the learning rates were tuned for 500 steps
 METRIC_EVERY = 20              # metric evaluated at steps 0, 20, ..., 300
@@ -68,7 +72,17 @@ N_GT_POOL = 40                 # GT cameras sampled per scene
 N_GT = 4                       # GT cameras per scenario
 N_PER = 10                     # cameras per GT and scenario
 N_EVAL_PER_GT = 3              # cameras per GT that are evaluated (metric stage)
-MAX_TRY = 200                  # attempts to fill the cameras of one (GT, scenario)
+USE_PROXY = True               # coarse occupancy-grid proxy that ranks the proposals (acceptance is ALWAYS the rendered NSO)
+PROXY_RES = 24                 # resolution of the coarse depth maps of the proxy
+PROXY_POINTS = 1_000_000       # surface points sampled from the mesh to build the occupancy grid
+PROXY_RANGE_M = 14.0           # ray-marching range of the proxy [m]
+PROXY_MAX_ERR = 0.15           # proxy is switched off for a scene if its median relative depth error vs. the rasteriser is larger
+PROPOSALS = 200                # proposals per proxy round (ranked by the proxy, cheap)
+VERIFY_BS = 32                 # cameras rasterised per round (the best-ranked ones)
+MAX_ROUNDS = 3                 # rounds per (scenario, GT); proxy scenarios get one extra blind round as a safety net
+PROXY_BAR = -0.35              # proposals whose predicted margin is below this are hopeless and are not rasterised
+PROXY_SURE = 0.05              # predicted margin from which a proposal counts as "surely inside" (kept in random order)
+FEAS_PROPOSALS = 120           # proposals per GT used to rank the GTs of S2 / S3 by feasibility
 MIN_CAMS = 20                  # a scene needs at least this many valid cameras for a scenario
 DEPTH_RES = 64                 # resolution of the depth maps used by the metrics
 TAU = 0.03                     # relative depth tolerance of the visibility test
@@ -442,6 +456,23 @@ GEN = dict(S0=gen_S0, S1=gen_S1, S2=gen_S2, S3=gen_S3, S4a=gen_S4a, S4b=gen_S4b,
 SLOT_CAP = {"S5": 2}                      # S5: exactly two cameras per yaw value
 EYE_FIXED = {"S0", "S4a", "S5"}           # scenarios in which the eye stays (nearly) at the GT eye
 
+# Exact pre-filters that need no rendering (they are sub-expressions of ACCEPT, so they never change what is accepted).
+POSE_RULE = {
+    "S1": lambda m, c: (m["rot"] >= 15) & (m["trans"] >= .3 * c["Z"]),
+    "S2": lambda m, c: m["trans"] <= .4 * c["unit"],
+}
+# Predicted margin of the NSO part of ACCEPT from the proxy's coarse NSO (a, b) = (NSO(c->g), NSO(g->c)):
+# >= 0 means "the rule is expected to hold". Scenarios without an NSO rule (S0, S5) are not ranked.
+_PM_GE5 = lambda a, b: np.minimum(a, b) - .5
+PRED_MARGIN = {
+    "S1": lambda a, b: np.minimum(a, b) - .6,
+    "S2": lambda a, b: .5 - np.minimum(a, b),
+    "S3": _PM_GE5,
+    "S4a": lambda a, b: np.minimum(np.maximum(a, b) - .9, .7 - np.minimum(a, b)),
+    "S4b": _PM_GE5,
+    "S4c": _PM_GE5,
+}
+
 
 # ======================================================================================
 # GT statistics used to choose the GTs of S2 / S3
@@ -498,66 +529,178 @@ def _gt_context(gts, i, Z, unit, cands, dom_pt):
                 pitch0=math.asin(float(np.clip(fwd[1], -1, 1))), Z=Z, unit=unit, cands=cands, dom_pt=dom_pt)
 
 
-def _fill(name, gi, c, roll, geom, gts_dev, Dg, tree, g_rng):
-    """Cameras of one (scenario, GT): up to N_PER accepted ones within MAX_TRY attempts."""
-    acc_fn, gen = ACCEPT[name], GEN[name]
-    cap = SLOT_CAP.get(name, N_PER)
-    kept, slots, tries = [], {}, 0
+def _valid_depth(D, unit):
+    """Same view test as scene._depth_ok (>= 90 % of the pixels hit, <= 3 % closer than MIN_NEAR, median depth >=
+    MIN_MED) but on the depth maps D (B,H,W) that are rendered anyway for the metrics (no extra 224 px rasterisation)."""
+    hit = D > 0
+    zi = torch.where(hit, D, torch.full_like(D, 1e9))
+    near = (zi < MIN_NEAR * unit).float().mean((1, 2))
+    med = zi.flatten(1).median(1).values
+    return (hit.float().mean((1, 2)) >= .9) & (near <= .03) & (med >= MIN_MED * unit)
+
+
+_WORLD = {}
+
+
+def get_world(seed, geom):
+    """Proxy world of a scene (None if switched off or if it cannot be built). It is re-sampled from the cached mesh
+    (nothing is stored on disk) and only the last scene is kept."""
+    if not USE_PROXY:
+        return None
+    if seed not in _WORLD:
+        _WORLD.clear()
+        try:
+            torch.manual_seed(8000 + seed)
+            pts = sample_points_from_meshes(geom["mesh"], PROXY_POINTS)[0]
+            _WORLD[seed] = ProxyWorld(pts, geom["unit"], IMG)
+            del pts
+        except Exception as e:                      # the proxy only accelerates the search: fall back to blind sampling
+            print(f"[exp8] proxy world unavailable for scene {seed} ({type(e).__name__}: {e}); blind sampling")
+            _WORLD[seed] = None
+        torch.cuda.empty_cache()
+    return _WORLD[seed]
+
+
+def _proxy_depth_error(world, gts, Dg, unit):
+    """Median relative error of the proxy's coarse depth w.r.t. the rasterised depth (both of the GT cameras)."""
+    Dp = world.depth(gts, PROXY_RES, PROXY_RANGE_M * unit)
+    Dr = Fnn.interpolate(Dg[:, None], size=(PROXY_RES, PROXY_RES), mode="nearest")[:, 0]
+    ok = (Dp > 0) & (Dr > 0)
+    if not bool(ok.any()):
+        return 1.0
+    return float(((Dp - Dr).abs() / Dr.clamp_min(1e-6))[ok].median())
+
+
+def _propose(name, c, n, roll, tree, g_rng, gt1):
+    """n random cameras of scenario `name` around the GT `gt1`, already passed through the cheap *exact* filters (pitch
+    limit, eye in free space, pose rule). Nothing is rendered. Returns None if the generator cannot produce cameras,
+    else a dict with the number of proposals `n`, the number kept `m` and, for the kept ones, eye / yaw / pitch / f /
+    rot / trans / slot arrays and the camera batch `cam`."""
+    P = GEN[name](g_rng, n, c)
+    if P is None:
+        return None
+    n = len(P["lf"])
+    eye, yaw, pitch = P["eye"], P["yaw"], P["pitch"]
+    ok = np.abs(pitch) <= PITCH_MAX
+    if name not in EYE_FIXED:
+        ok &= tree.query(eye[:, [0, 2]])[0] <= .3 * c["unit"]       # eye must be in free space (near a valid eye)
+    sel = np.nonzero(ok)[0]
+    if len(sel) == 0:
+        return dict(n=n, m=0)
+    f = c["f0"] * np.exp(P["lf"][sel])
+    cam = cam_from_params(to_tensor(eye[sel]), to_tensor(yaw[sel]), to_tensor(pitch[sel]), to_tensor(f),
+                          torch.full((len(sel),), roll, device=dev))
+    e = pose_errors(cam, expand_cam(gt1, len(sel)))
+    rot, trans = e["rot_deg"].cpu().numpy(), e["trans"].cpu().numpy()
+    keep = POSE_RULE[name](dict(rot=rot, trans=trans), c) if name in POSE_RULE else np.ones(len(sel), bool)
+    idx = np.nonzero(keep)[0]
+    if len(idx) == 0:
+        return dict(n=n, m=0)
+    src = sel[idx]
+    slot = P["slot"][src].astype(int) if "slot" in P else np.zeros(len(idx), int)
+    return dict(n=n, m=len(idx), eye=eye[src], yaw=yaw[src], pitch=pitch[src], f=f[idx], rot=rot[idx], trans=trans[idx],
+                slot=slot, cam=idx_cams(cam, torch.as_tensor(idx, device=dev)))
+
+
+def _proxy_scores(name, world, cam, gt1, Dg_c, c):
+    """(margin, valid) of the cameras `cam` according to the proxy: margin >= 0 = the NSO rule of the scenario is
+    expected to hold; valid = the view looks acceptable (same test as _valid_depth, with slack for the coarse depth)."""
+    m = n_cams(cam)
+    Dc = world.depth(cam, PROXY_RES, PROXY_RANGE_M * c["unit"])
+    gtx, Dgx = expand_cam(gt1, m), Dg_c.expand(m, -1, -1)
+    ab = world.nso(cam, Dc, gtx, Dgx, PROXY_RES, TAU).cpu().numpy()      # NSO(c -> g)
+    ba = world.nso(gtx, Dgx, cam, Dc, PROXY_RES, TAU).cpu().numpy()      # NSO(g -> c)
+    hit, near, med = world.view_stats(Dc, c["unit"], MIN_NEAR)
+    valid = ((hit >= .8) & (near <= .06) & (med >= .8 * MIN_MED * c["unit"])).cpu().numpy()
+    return PRED_MARGIN[name](ab, ba), valid
+
+
+def _fill(name, gi, c, roll, geom, gts_dev, Dg, tree, g_rng, world=None):
+    """Cameras of one (scenario, GT): up to N_PER accepted ones. Returns (rows, stats).
+
+    Per round: random proposals -> exact pose pre-filter (no rendering) -> ranking by the coarse proxy -> the best
+    VERIFY_BS are rasterised once (64 px depth) -> view test -> NSO / DCRE -> ACCEPT (the rendered NSO decides).
+    Scenarios with a proxy rule get MAX_ROUNDS proxy rounds plus one blind round (random proposals, no proxy) as a
+    safety net against a wrong proxy; the other scenarios use blind rounds only."""
+    acc_fn, cap = ACCEPT[name], SLOT_CAP.get(name, N_PER)
     gt1 = idx_cams(gts_dev, [gi])
-    while len(kept) < N_PER and tries < MAX_TRY:
-        P = gen(g_rng, 40, c)
-        if P is None:
+    use_proxy = world is not None and name in PRED_MARGIN
+    Dg_c = world.depth(gt1, PROXY_RES, PROXY_RANGE_M * c["unit"]) if use_proxy else None
+    modes = ["proxy"] * MAX_ROUNDS + ["blind"] if use_proxy else ["blind"] * MAX_ROUNDS
+    kept, slots = [], {}
+    st = dict(proposed=0, pose_ok=0, proxy_ok=0, raster=0, accepted=0)
+    for mode in modes:
+        if len(kept) >= N_PER:
             break
-        n = len(P["lf"])
-        tries += n
-        eye, yaw, pitch = P["eye"], P["yaw"], P["pitch"]
-        ok = np.abs(pitch) <= PITCH_MAX
-        if name not in EYE_FIXED:
-            ok &= tree.query(eye[:, [0, 2]])[0] <= .3 * c["unit"]       # eye must be in free space (near a valid eye)
-        if not ok.any():
+        p = _propose(name, c, PROPOSALS if mode == "proxy" else VERIFY_BS, roll, tree, g_rng, gt1)
+        if p is None:
+            break
+        st["proposed"] += p["n"]
+        st["pose_ok"] += p["m"]
+        if p["m"] == 0:
             continue
-        sel = np.nonzero(ok)[0]
-        f = c["f0"] * np.exp(P["lf"][sel])
-        cam = cam_from_params(to_tensor(eye[sel]), to_tensor(yaw[sel]), to_tensor(pitch[sel]), to_tensor(f),
-                              torch.full((len(sel),), roll, device=dev))
-        good = _pre_ok(cam, geom).cpu().numpy()
-        if not good.any():
+        order = np.arange(p["m"])
+        if mode == "proxy":
+            margin, valid = _proxy_scores(name, world, p["cam"], gt1, Dg_c, c)
+            cand = np.nonzero(valid & (margin >= PROXY_BAR))[0]
+            sure = cand[margin[cand] >= PROXY_SURE]                  # expected to satisfy the rule: random order, so the
+            rest = cand[margin[cand] < PROXY_SURE]                   # accepted cameras are not all at the extreme end
+            order = np.concatenate([g_rng.permutation(sure), rest[np.argsort(-margin[rest], kind="stable")]]).astype(int)
+            st["proxy_ok"] += len(order)
+        order = order[:VERIFY_BS]
+        if len(order) == 0:
             continue
-        sel, f, cam = sel[good], f[good], idx_cams(cam, torch.as_tensor(np.nonzero(good)[0], device=dev))
-        m = len(sel)
-        gtb = expand_cam(gt1, m)
-        met = pair_metrics(cam, render_depth(geom["mesh"], cam), gtb, Dg[gi][None].expand(m, -1, -1))
-        e = pose_errors(cam, gtb)
-        met["rot"], met["trans"] = e["rot_deg"].cpu().numpy(), e["trans"].cpu().numpy()
-        acc = acc_fn(met, c)
-        for j in np.nonzero(acc)[0]:
-            s_ = int(P["slot"][sel[j]]) if "slot" in P else 0
+        cv = idx_cams(p["cam"], torch.as_tensor(order, device=dev))
+        Dc = render_depth(geom["mesh"], cv)
+        st["raster"] += len(order)
+        good = np.nonzero(_valid_depth(Dc, c["unit"]).cpu().numpy())[0]
+        if len(good) == 0:
+            continue
+        order, gsel = order[good], torch.as_tensor(good, device=dev)
+        cv, Dc = idx_cams(cv, gsel), Dc[gsel]
+        m = len(order)
+        met = pair_metrics(cv, Dc, expand_cam(gt1, m), Dg[gi][None].expand(m, -1, -1))
+        met["rot"], met["trans"] = p["rot"][order], p["trans"][order]
+        for j in np.nonzero(acc_fn(met, c))[0]:
+            k = order[j]
+            s_ = int(p["slot"][k])
             if slots.get(s_, 0) >= cap or len(kept) >= N_PER:
                 continue
             slots[s_] = slots.get(s_, 0) + 1
-            kept.append(dict(eye=eye[sel[j]], yaw=yaw[sel[j]], pitch=pitch[sel[j]], f=f[j], gt=gi,
+            kept.append(dict(eye=p["eye"][k], yaw=p["yaw"][k], pitch=p["pitch"][k], f=p["f"][k], gt=gi,
                              nso_ab=met["nso_ab"][j], nso_ba=met["nso_ba"][j], nso_min=met["nso_min"][j],
-                             rot=met["rot"][j], trans=met["trans"][j], lf=float(np.log(f[j] / c["f0"]))))
-    return kept
+                             rot=met["rot"][j], trans=met["trans"][j], lf=float(np.log(p["f"][k] / c["f0"]))))
+    st["accepted"] = len(kept)
+    return kept, st
 
 
 def build_pairs(seed):
     geom = get_geom(seed)
+    world = get_world(seed, geom)
     g_rng = np.random.default_rng(8000 + seed)
     unit, mesh = geom["unit"], geom["mesh"]
-    # --- 40 GT cameras; #0 is the GT of the exp1 cache
+    # --- 40 GT cameras; #0 is the GT of the exp1 cache (validated in batches on the 64 px depth)
     d0 = torch.load(cache_dir() / f"scene_{seed:03d}.pt", weights_only=False)
     gl = [to_dev(d0["gt"])]
     tries = 0
     while len(gl) < N_GT_POOL and tries < 20 * N_GT_POOL:
-        tries += 1
-        g1 = sample_gt(g_rng, geom)
-        if bool(_pre_ok(g1, geom)[0]):
-            gl.append(g1)
+        m = 2 * (N_GT_POOL - len(gl)) + 8
+        tries += m
+        cand = cat_cams([sample_gt(g_rng, geom) for _ in range(m)])
+        ok = np.nonzero(_valid_depth(render_depth(mesh, cand), unit).cpu().numpy())[0]
+        gl += [idx_cams(cand, [int(j)]) for j in ok[:N_GT_POOL - len(gl)]]
     if len(gl) < N_GT_POOL:
         raise RuntimeError(f"scene {seed}: only {len(gl)} valid GT cameras")
     gts = cat_cams(gl)
     Dg = render_depth(mesh, gts)
+    if world is not None:                                   # safety net: is the proxy consistent with the rasteriser here?
+        err = _proxy_depth_error(world, gts, Dg, unit)
+        print(f"  scene {seed}: proxy median relative depth error {err:.3f}", end=" ")
+        if err > PROXY_MAX_ERR:
+            print(f"> {PROXY_MAX_ERR}: proxy switched off for this scene (blind sampling)")
+            world = None
+        else:
+            print("(ok)")
     Zs = np.array([float(torch.quantile(Dg[i][Dg[i] > 0], .25)) for i in range(N_GT_POOL)])
     disc = depth_discontinuity(Dg).cpu().numpy()
     dom = [dominant_surface(idx_cams(gts, [i]), Dg[i]) for i in range(N_GT_POOL)]
@@ -565,20 +708,47 @@ def build_pairs(seed):
     roll = cam_roll(gts).cpu().numpy()
     f0 = gts["K"][:, 0, 0].cpu().numpy()
     tree = cKDTree(geom["cands"][:, [0, 2]])
+
+    def ctx(gi):
+        c = _gt_context(gts, gi, Zs[gi], unit, geom["cands"], dom_pt[gi])
+        c["f0"] = f0[gi]
+        return c
+
     first = list(range(N_GT))
     gt_sets = {s: first for s in SCENARIOS}
-    gt_sets["S2"] = [int(i) for i in np.argsort(-disc)[:N_GT]]
-    gt_sets["S3"] = [int(i) for i in np.argsort(-share)[:N_GT] if share[i] >= .4]
+    old = dict(S2=[int(i) for i in np.argsort(-disc)[:N_GT]],                       # most depth discontinuities
+               S3=[int(i) for i in np.argsort(-share)[:N_GT] if share[i] >= .4])    # largest dominant plane
+    for name in ("S2", "S3"):                               # GTs around which the scenario is actually buildable
+        gt_sets[name] = old[name]
+        if world is None:
+            continue
+        score = np.zeros(N_GT_POOL, int)
+        for gi in range(N_GT_POOL):
+            if name == "S3" and dom_pt[gi] is None:
+                continue
+            c, gt1 = ctx(gi), idx_cams(gts, [gi])
+            p = _propose(name, c, FEAS_PROPOSALS, float(roll[gi]), tree, g_rng, gt1)
+            if p is None or p["m"] == 0:
+                continue
+            margin, valid = _proxy_scores(name, world, p["cam"], gt1, world.depth(gt1, PROXY_RES, PROXY_RANGE_M * unit), c)
+            score[gi] = int((valid & (margin >= 0)).sum())
+        best = [int(i) for i in np.argsort(-score, kind="stable") if score[i] > 0][:N_GT]
+        gt_sets[name] = best + [i for i in old[name] if i not in best][:N_GT - len(best)]
     scen, counts = {}, []
     for name in SCENARIOS:
-        rows = []
+        t0 = time.time()
+        rows, tot = [], dict(proposed=0, pose_ok=0, proxy_ok=0, raster=0, accepted=0)
         for gi in gt_sets[name]:
-            c = _gt_context(gts, gi, Zs[gi], unit, geom["cands"], dom_pt[gi])
-            c["f0"] = f0[gi]
-            rows += _fill(name, gi, c, float(roll[gi]), geom, gts, Dg, tree, g_rng)
+            r, st = _fill(name, gi, ctx(gi), float(roll[gi]), geom, gts, Dg, tree, g_rng, world)
+            rows += r
+            for k in tot:
+                tot[k] += st[k]
         used = len(rows) >= MIN_CAMS
+        print(f"  scene {seed} {name}: {len(rows)} cams ({'used' if used else 'DROPPED'}), proposed {tot['proposed']}, "
+              f"pose-ok {tot['pose_ok']}, proxy-ok {tot['proxy_ok']}, rasterised {tot['raster']} "
+              f"({time.time() - t0:.0f}s)", flush=True)
         counts.append(dict(scene=seed, scenario=name, n=len(rows), used=used, gts=gt_sets[name],
-                           per_gt=[sum(r["gt"] == g for r in rows) for g in gt_sets[name]]))
+                           per_gt=[sum(r["gt"] == g for r in rows) for g in gt_sets[name]], **tot))
         if used:
             rank = np.zeros(len(rows), int)
             seen = {}

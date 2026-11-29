@@ -245,8 +245,9 @@ def _mat_info(vis):
     return img, fac
 
 
-def _read_glb(path):
-    """List of dicts (V, F, uv|None, img|None, color) with node transforms applied."""
+def _read_glb(path, textured=True):
+    """List of dicts (V, F, uv|None, img|None, color) with node transforms applied.
+    textured=False: textures / UVs are not decoded at all (geometry only; face order is unchanged)."""
     try:
         sc = trimesh.load(path, force="scene", process=False)
     except Exception as e:
@@ -259,6 +260,9 @@ def _read_glb(path):
         V, F = np.asarray(g.vertices, np.float32), np.asarray(g.faces, np.int64)
         vis, uv, img = g.visual, None, None
         color = np.array([.6, .6, .6])
+        if not textured:
+            out.append(dict(V=V, F=F, uv=None, img=None, color=color))
+            continue
         if getattr(vis, "kind", None) == "texture":
             img, fac = _mat_info(vis)
             color = fac
@@ -327,8 +331,9 @@ def _pack(tiles, prio, size, pad=4):
     return atlas, rects
 
 
-def _assemble(data):
-    """Stage + all object instances -> one Meshes with a single packed texture atlas (un-normalised)."""
+def _assemble(data, textured=True):
+    """Stage + all object instances -> one Meshes with a single packed texture atlas (un-normalised).
+    textured=False: plain geometry Meshes([V],[F]) without textures / atlas."""
     scene = data["scene"]
     assets, tiles, prio, color_tid = {}, [], [], {}
 
@@ -337,9 +342,12 @@ def _assemble(data):
             return
         Ro = _orient(cfg)
         parts = []
-        for gm in _read_glb(glb):
+        for gm in _read_glb(glb, textured):
             V = (gm["V"] @ Ro.T).astype(np.float32)
             uv = gm["uv"]
+            if not textured:
+                parts.append(dict(V=torch.from_numpy(V).to(dev), F=torch.from_numpy(gm["F"]).to(dev), uv=None, tid=-1))
+                continue
             if gm["img"] is not None and uv is not None:
                 tid = len(tiles)
                 tiles.append(gm["img"])
@@ -373,9 +381,12 @@ def _assemble(data):
         inst.append((n, Rot.from_quat(_wxyz_to_xyzw(o.get("rotation", [1, 0, 0, 0]))).as_matrix(),
                      np.asarray(o.get("translation", [0, 0, 0]), float), sc))
 
-    atlas, rects = _pack(tiles, prio, TEX_SIZE)
+    if textured:
+        atlas, rects = _pack(tiles, prio, TEX_SIZE)
     for parts in assets.values():  # remap per-vertex uv into the packed atlas
         for p in parts:
+            if not textured:
+                break
             x, y, w, h = rects[p["tid"]]
             u, v = p["uv"][:, 0], p["uv"][:, 1]
             U = (x + u * w) / TEX_SIZE
@@ -392,9 +403,16 @@ def _assemble(data):
             Vs.append((p["V"] * st) @ Rt.T + tt)
             F = p["F"] + off
             Fs.append(F[:, [0, 2, 1]] if flip else F)
-            UVs.append(p["uvp"])
+            if textured:
+                UVs.append(p["uvp"])
             off += len(p["V"])
-    V, F, UV = torch.cat(Vs), torch.cat(Fs), torch.cat(UVs)
+    V, F = torch.cat(Vs), torch.cat(Fs)
+    if not textured:
+        print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces (geometry only)")
+        del assets, Vs, Fs
+        torch.cuda.empty_cache()
+        return Meshes([V], [F])
+    UV = torch.cat(UVs)
     print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces, "
           f"{len(tiles)} textures -> {TEX_SIZE}x{TEX_SIZE} atlas")
     maps = torch.from_numpy(atlas).to(dev).float().div_(255.)[None]
@@ -437,11 +455,12 @@ def _interior_setup(Pn, Nn, k, rng):
 
 
 @functools.lru_cache(maxsize=2)  # assembling a whole house is slow; build_scene_data / callers reuse it
-def make_scene(seed):
-    """HSSD scene number `seed % NUM_SCENES`. Returns mesh, centre, bounding radius and 2048 surface points."""
+def make_scene(seed, textured=True):
+    """HSSD scene number `seed % NUM_SCENES`. Returns mesh, centre, bounding radius and 2048 surface points.
+    textured=False: geometry-only mesh (no texture decoding); unit, cands and pts are identical to the textured scene."""
     ids = _scene_ids()
     sid = ids[seed % len(ids)]
-    mesh = _assemble(_fetch_scene(sid))
+    mesh = _assemble(_fetch_scene(sid), textured)
 
     torch.manual_seed(seed)
     P, Nn = sample_points_from_meshes(mesh, 300000, return_normals=True)

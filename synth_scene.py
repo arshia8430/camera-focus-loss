@@ -1,36 +1,29 @@
 """Synthetic indoor scene generator and PyTorch3D renderer for Experiment 8.
 
-Drop-in replacement for `scene.py` providing:
-  - Rich multi-scale geometric indoor scenes (walls, floor, ceiling, partition/shelf,
-    tables, chairs, tabletop & shelf objects, wall frames) built with PyTorch3D.
-  - Procedural UV-mapped texture atlas so RGB renders have rich visual structure for
-    DINO feature similarity while depth/geometry remains clean for NSO and DCRE.
-  - Both valid random sampling (`sample_gt`, `sample_random_cams`, `build_scene_data`)
-    and deterministic/engineered scenario camera generators (`build_scenario_cams`)
-    for S0, S1, S2, S3, S4a, S4b, S4c, and S5.
-"""
+Every scene seed gives a *different* room (layout, sizes, furniture placement, clutter, textures); scenes are never
+re-used through a modulo.  Geometry is axis-aligned boxes / cylinders.  Every face is subdivided into ~0.5-1 m cells and
+each cell carries its own full [0,1] UV square, so (a) horizontal faces (floor, ceiling, table tops) are textured
+correctly and (b) the texture scale is the same for big and small surfaces.
 
+Besides rendering, the module provides
+  * `sample_gt`            : valid GT cameras (clearance, depth statistics, not inside geometry),
+  * `cam_valid`            : the same validity test for any camera batch (used to filter scenario cameras),
+  * `build_scenario_cams`  : *proposal* generators for the scenarios S0..S5 (acceptance is decided in exp8.py by
+                             measured NSO / occlusion / distance criteria, not assumed).
+"""
 from __future__ import annotations
 
 import functools
 import math
-from typing import Dict, List, Optional, Tuple
+import zlib
+from typing import Dict, List, Tuple
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from PIL import Image, ImageDraw
 from pytorch3d.ops import sample_points_from_meshes
-from pytorch3d.renderer import (
-    BlendParams,
-    DirectionalLights,
-    HardPhongShader,
-    Materials,
-    MeshRasterizer,
-    MeshRenderer,
-    RasterizationSettings,
-    TexturesUV,
-)
+from pytorch3d.renderer import (BlendParams, DirectionalLights, HardPhongShader, Materials, MeshRasterizer,
+                                MeshRenderer, RasterizationSettings, TexturesUV)
 from pytorch3d.structures import Meshes
 from pytorch3d.utils import cameras_from_opencv_projection
 from scipy.spatial import cKDTree
@@ -38,132 +31,89 @@ from scipy.spatial import cKDTree
 from config import CFG, IMG, dev
 from utils import cat_cams, idx_cams, look_at_R, make_K, n_cams, to_tensor
 
-# ======================================================================================
-# Configuration constants (matching scene.py interface)
-# ======================================================================================
-NUM_SCENES: int = int(CFG.get("synth_num_scenes", 6)) if isinstance(CFG, dict) else 6
-NORM_RAD: float = float(CFG.get("bmvs_rad", 2.0)) if isinstance(CFG, dict) else 2.0
+NORM_RAD: float = float(CFG.get("bmvs_rad", 2.0))
 TEX_SIZE: int = 2048
 ZNEAR: float = 0.01
 
-EYE_H: Tuple[float, float] = (1.30, 1.65)   # camera height above local floor in metres
-CLEARANCE: float = 0.35                     # minimum clearance from nearby surfaces [m]
-MAX_SHIFT: float = 2.5                      # max horizontal shift for random cams [m]
-MIN_NEAR: float = 0.25                      # min acceptable depth fraction threshold [m]
-MIN_MED: float = 0.65                       # min acceptable median depth [m]
+EYE_H: Tuple[float, float] = (1.30, 1.65)   # camera height above the floor [m]
+CLEARANCE: float = 0.35                     # clearance of candidate eye positions from surfaces / furniture [m]
+EYE_CLEAR: float = 0.20                     # minimum distance of ANY valid camera from a surface [m]
+MAX_SHIFT: float = 2.5
+MIN_NEAR: float = 0.25                      # [m]
+MIN_MED: float = 0.65                       # [m]
 
 
 # ======================================================================================
-# Low-level procedural geometry helpers (outward-facing triangle winding)
+# Geometry. Faces are subdivided in cells; each cell has its own UV square (correct on every face, tiled texture)
 # ======================================================================================
-def _box_mesh(
-    center: Tuple[float, float, float],
-    size: Tuple[float, float, float],
-    device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Axis-aligned box centered at `center` with extents `size=(sx, sy, sz)`.
-    Returns V (8,3), F (12,3) with outward normals, and per-vertex planar UVs (8,2)."""
-    cx, cy, cz = center
-    hx, hy, hz = 0.5 * size[0], 0.5 * size[1], 0.5 * size[2]
-    V = torch.tensor(
-        [
-            [cx - hx, cy - hy, cz - hz],  # 0: (-,-,-)
-            [cx + hx, cy - hy, cz - hz],  # 1: (+,-,-)
-            [cx + hx, cy + hy, cz - hz],  # 2: (+,+,-)
-            [cx - hx, cy + hy, cz - hz],  # 3: (-,+,-)
-            [cx - hx, cy - hy, cz + hz],  # 4: (-,-,+)
-            [cx + hx, cy - hy, cz + hz],  # 5: (+,-,+)
-            [cx + hx, cy + hy, cz + hz],  # 6: (+,+,+)
-            [cx - hx, cy + hy, cz + hz],  # 7: (-,+,+)
-        ],
-        dtype=torch.float32,
-        device=device,
-    )
-    # Outward-facing triangles for each of the 6 faces
-    F = torch.tensor(
-        [
-            # -Z face (normal 0,0,-1): vertices 0,3,2,1 seen from -Z -> 0,2,1 and 0,3,2
-            [0, 2, 1],
-            [0, 3, 2],
-            # +Z face (normal 0,0,+1): vertices 4,5,6,7 seen from +Z -> 4,6,5 and 4,7,6
-            [4, 6, 5],
-            [4, 7, 6],
-            # -Y face (normal 0,-1,0): vertices 0,1,5,4 seen from -Y -> 0,5,1 and 0,4,5
-            [0, 5, 1],
-            [0, 4, 5],
-            # +Y face (normal 0,+1,0): vertices 3,7,6,2 seen from +Y -> 3,6,7 and 3,2,6
-            [3, 6, 7],
-            [3, 2, 6],
-            # -X face (normal -1,0,0): vertices 0,4,7,3 seen from -X -> 0,7,4 and 0,3,7
-            [0, 7, 4],
-            [0, 3, 7],
-            # +X face (normal +1,0,0): vertices 1,2,6,5 seen from +X -> 1,6,2 and 1,5,6
-            [1, 6, 2],
-            [1, 5, 6],
-        ],
-        dtype=torch.int64,
-        device=device,
-    )
-    UV = torch.tensor(
-        [
-            [0.0, 0.0],
-            [1.0, 0.0],
-            [1.0, 1.0],
-            [0.0, 1.0],
-            [1.0, 0.0],
-            [0.0, 0.0],
-            [0.0, 1.0],
-            [1.0, 1.0],
-        ],
-        dtype=torch.float32,
-        device=device,
-    )
-    return V, F, UV
+def _face_cells(center, size, ax, sg, tile):
+    """One box face (axis `ax`, side `sg`) split into cells of about `tile` metres. Returns V (n,3), F (m,3), UV (n,2)
+    with triangle winding such that the geometric normal points outwards (+sg along `ax`)."""
+    o = [a for a in range(3) if a != ax]
+    nu, nv = max(1, int(round(size[o[0]] / tile))), max(1, int(round(size[o[1]] / tile)))
+    n = np.zeros(3); n[ax] = sg
+    eu = np.zeros(3); eu[o[0]] = 1.0
+    ev = np.zeros(3); ev[o[1]] = 1.0
+    flip = float(np.dot(np.cross(eu, ev), n)) < 0.0
+    origin = np.array(center, dtype=np.float64)
+    origin[ax] += sg * 0.5 * size[ax]
+    origin[o[0]] -= 0.5 * size[o[0]]
+    origin[o[1]] -= 0.5 * size[o[1]]
+    m = 0.01                                   # keep UVs slightly inside the atlas cell (no bleeding from neighbours)
+    V, Fc, UV = [], [], []
+    for i in range(nu):
+        for j in range(nv):
+            u0, u1 = i / nu * size[o[0]], (i + 1) / nu * size[o[0]]
+            v0, v1 = j / nv * size[o[1]], (j + 1) / nv * size[o[1]]
+            b = len(V)
+            V += [origin + eu * u0 + ev * v0, origin + eu * u1 + ev * v0,
+                  origin + eu * u1 + ev * v1, origin + eu * u0 + ev * v1]
+            UV += [[m, m], [1 - m, m], [1 - m, 1 - m], [m, 1 - m]]
+            Fc += [[b, b + 1, b + 2], [b, b + 2, b + 3]] if not flip else [[b, b + 2, b + 1], [b, b + 3, b + 2]]
+    return np.array(V), np.array(Fc), np.array(UV)
 
 
-def _cylinder_approx_mesh(
-    base_center: Tuple[float, float, float],
-    radius: float,
-    height: float,
-    segs: int = 18,
-    device: torch.device = torch.device("cpu"),
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Closed polygonal cylinder standing along +Y from `y = base_center[1]` to `y + height`."""
+def _box_mesh(center, size, device, tile: float = 0.8):
+    Vs, Fs, UVs, off = [], [], [], 0
+    for ax in range(3):
+        for sg in (-1, 1):
+            V, Fc, UV = _face_cells(center, size, ax, sg, tile)
+            Vs.append(V); Fs.append(Fc + off); UVs.append(UV); off += len(V)
+    return (torch.from_numpy(np.concatenate(Vs)).float().to(device),
+            torch.from_numpy(np.concatenate(Fs)).long().to(device),
+            torch.from_numpy(np.concatenate(UVs)).float().to(device))
+
+
+def _cylinder_mesh(base_center, radius, height, segs, device):
+    """Closed polygonal cylinder along +Y. Outward winding on the side AND on both caps; the texture seam has its
+    own duplicated vertices (no smearing)."""
     cx, by, cz = base_center
     ty = by + height
-    angles = np.linspace(0.0, 2.0 * math.pi, segs, endpoint=False)
-    cos_a = np.cos(angles)
-    sin_a = np.sin(angles)
-
-    bot_v = np.stack([cx + radius * cos_a, np.full(segs, by), cz + radius * sin_a], axis=1)
-    top_v = np.stack([cx + radius * cos_a, np.full(segs, ty), cz + radius * sin_a], axis=1)
-    centers_v = np.array([[cx, by, cz], [cx, ty, cz]], dtype=np.float32)
-
-    V_np = np.vstack([bot_v, top_v, centers_v]).astype(np.float32)
-    V = torch.from_numpy(V_np).to(device)
-
-    faces: List[List[int]] = []
-    bot_c, top_c = 2 * segs, 2 * segs + 1
+    ang = np.linspace(0.0, 2.0 * math.pi, segs + 1)
+    ring = segs + 1
+    bot = np.stack([cx + radius * np.cos(ang), np.full(ring, by), cz + radius * np.sin(ang)], 1)
+    top = np.stack([cx + radius * np.cos(ang), np.full(ring, ty), cz + radius * np.sin(ang)], 1)
+    u = (ang / (2 * math.pi)).astype(np.float32) * 0.98 + 0.01
+    uv_b = np.stack([u, np.full(ring, 0.01, np.float32)], 1)
+    uv_t = np.stack([u, np.full(ring, 0.99, np.float32)], 1)
+    V = [bot, top]; UV = [uv_b, uv_t]; Fc = []
     for i in range(segs):
-        j = (i + 1) % segs
-        b0, b1 = i, j
-        t0, t1 = segs + i, segs + j
-        # Side quad -> two outward triangles
-        faces.append([b0, t1, b1])
-        faces.append([b0, t0, t1])
-        # Bottom cap (normal -Y)
-        faces.append([bot_c, b1, b0])
-        # Top cap (normal +Y)
-        faces.append([top_c, t0, t1])
-
-    F = torch.tensor(faces, dtype=torch.int64, device=device)
-
-    u_ring = (angles / (2.0 * math.pi)).astype(np.float32)
-    uv_bot = np.stack([u_ring, np.zeros(segs, np.float32)], axis=1)
-    uv_top = np.stack([u_ring, np.ones(segs, np.float32)], axis=1)
-    uv_c = np.array([[0.5, 0.0], [0.5, 1.0]], dtype=np.float32)
-    UV = torch.from_numpy(np.vstack([uv_bot, uv_top, uv_c])).to(device)
-    return V, F, UV
+        b0, b1, t0, t1 = i, i + 1, ring + i, ring + i + 1
+        Fc += [[b0, t1, b1], [b0, t0, t1]]
+    off = 2 * ring
+    for y, sgn in ((by, -1), (ty, +1)):                       # caps: own centre + own ring
+        c = np.array([[cx, y, cz]])
+        rim = np.stack([cx + radius * np.cos(ang[:-1]), np.full(segs, y), cz + radius * np.sin(ang[:-1])], 1)
+        V += [c, rim]
+        UV += [np.array([[0.5, 0.5]], np.float32),
+               (0.5 + 0.49 * np.stack([np.cos(ang[:-1]), np.sin(ang[:-1])], 1)).astype(np.float32)]
+        for i in range(segs):
+            a, b = off + 1 + i, off + 1 + (i + 1) % segs
+            Fc += [[off, b, a]] if sgn > 0 else [[off, a, b]]  # top: normal +Y, bottom: normal -Y
+        off += 1 + segs
+    return (torch.from_numpy(np.concatenate(V)).float().to(device),
+            torch.from_numpy(np.array(Fc)).long().to(device),
+            torch.from_numpy(np.concatenate(UV)).float().to(device))
 
 
 # ======================================================================================
@@ -171,7 +121,7 @@ def _cylinder_approx_mesh(
 # ======================================================================================
 def _make_tile(style: str, base_rgb: Tuple[int, int, int], accent_rgb: Tuple[int, int, int], size: int = 256) -> Image.Image:
     """Create a structured 2D pattern tile so rendered views have crisp multi-scale texture."""
-    rng = np.random.default_rng(abs(hash((style, base_rgb, accent_rgb, size))) % (2**31))
+    rng = np.random.default_rng(zlib.crc32(repr((style, tuple(base_rgb), tuple(accent_rgb), size)).encode()))  # deterministic across processes
     yy, xx = np.mgrid[0:size, 0:size].astype(np.float32) / float(size)
     b = np.array(base_rgb, dtype=np.float32)
     a = np.array(accent_rgb, dtype=np.float32)
@@ -235,251 +185,188 @@ def _pack_tiles(tiles: List[Image.Image], atlas_size: int = TEX_SIZE, pad: int =
     return atlas, rects
 
 
+
 # ======================================================================================
-# Scene templates & rich multi-scale indoor construction
+# Scene specification: every seed -> its own layout
 # ======================================================================================
+_STYLES = ["checker", "stripes", "grid_panel", "dots"]
+
+
+def _rand_pair(rng, light=False):
+    lo, hi = (185, 240) if light else (70, 225)
+    base = tuple(int(x) for x in rng.integers(lo, hi, 3))
+    k = float(rng.uniform(0.45, 0.70))
+    return base, tuple(int(np.clip(x * k, 0, 255)) for x in base)
+
+
+def _overlap(a, b, m=0.45):
+    """2D rectangles (x0, x1, z0, z1) closer than margin m."""
+    return not (a[1] + m < b[0] or b[1] + m < a[0] or a[3] + m < b[2] or b[3] + m < a[2])
+
+
 def _scene_spec(seed: int) -> Dict:
-    """Deterministic blueprint for scene variant `seed % NUM_SCENES`."""
-    idx = int(seed) % max(1, NUM_SCENES)
-    rng = np.random.default_rng(1000 + idx)
+    rng = np.random.default_rng(1000 + int(seed))
 
-    palettes = [
-        dict(floor=("checker", (175, 165, 150), (110, 102, 92)),
-             wall=("grid_panel", (225, 222, 214), (130, 145, 168)),
-             table=("wood_grain", (155, 105, 62), (92, 58, 30)),
-             accent1=("dots", (195, 72, 65), (245, 225, 160)),
-             accent2=("stripes", (58, 118, 168), (220, 235, 245))),
-        dict(floor=("stripes", (145, 148, 152), (95, 100, 108)),
-             wall=("checker", (215, 210, 198), (150, 130, 110)),
-             table=("wood_grain", (130, 88, 56), (72, 46, 26)),
-             accent1=("grid_panel", (72, 155, 115), (235, 245, 230)),
-             accent2=("dots", (210, 130, 52), (45, 45, 50))),
-        dict(floor=("grid_panel", (160, 155, 148), (105, 98, 90)),
-             wall=("stripes", (220, 218, 212), (120, 135, 150)),
-             table=("wood_grain", (145, 98, 58), (82, 52, 28)),
-             accent1=("stripes", (165, 78, 120), (248, 232, 240)),
-             accent2=("checker", (65, 110, 155), (235, 220, 180))),
-    ]
-    pal = palettes[idx % len(palettes)]
+    def tex(light=False):
+        st = _STYLES[int(rng.integers(len(_STYLES)))]
+        b, a = _rand_pair(rng, light)
+        return (st, b, a)
 
-    room_w = float(rng.uniform(5.2, 6.4))
-    room_d = float(rng.uniform(5.2, 6.4))
-    room_h = float(rng.uniform(2.8, 3.2))
-
-    # Primary table & focal objects placed in front of typical interior vantage points
-    table_z = float(rng.uniform(-1.35, -0.95))
-    table_x = float(rng.uniform(-0.25, 0.25))
-    table_w = float(rng.uniform(1.50, 1.85))
-    table_d = float(rng.uniform(0.85, 1.05))
-    table_top_y = 0.75
-
-    # Foreground occluder block/post (creates realistic S2 occlusion when camera is near)
-    occ_x = table_x - 0.35
-    occ_z = table_z + 0.58
-    occ_h = float(rng.uniform(0.85, 1.15))
-
-    # Background feature wall / divider + shelf/cabinet
-    back_wall_z = -0.5 * room_d + 0.08
-    divider_x = float(rng.uniform(0.95, 1.35))
-    divider_z = float(rng.uniform(-1.55, -1.05))
-
-    return dict(
-        idx=idx,
-        pal=pal,
-        room_w=room_w,
-        room_d=room_d,
-        room_h=room_h,
-        table_x=table_x,
-        table_z=table_z,
-        table_w=table_w,
-        table_d=table_d,
-        table_top_y=table_top_y,
-        occ_x=occ_x,
-        occ_z=occ_z,
-        occ_h=occ_h,
-        back_wall_z=back_wall_z,
-        divider_x=divider_x,
-        divider_z=divider_z,
-    )
+    pal = dict(floor=tex(), wall=tex(light=True),
+               table=("wood_grain", (int(rng.integers(120, 165)), int(rng.integers(80, 110)), int(rng.integers(45, 70))),
+                      (80, 50, 28)),
+               accent1=tex(), accent2=tex())
+    rw, rd, rh = float(rng.uniform(5.0, 7.0)), float(rng.uniform(5.0, 7.0)), float(rng.uniform(2.7, 3.2))
+    tw, td = float(rng.uniform(1.50, 1.85)), float(rng.uniform(0.85, 1.05))
+    tx, tz = float(rng.uniform(-0.5, 0.5)), float(rng.uniform(-1.2, -0.6))
+    occ_w, occ_d, occ_h = float(rng.uniform(0.30, 0.50)), float(rng.uniform(0.25, 0.40)), float(rng.uniform(0.85, 1.50))
+    occ_x, occ_z = tx + float(rng.uniform(-0.6, 0.2)), tz + 0.5 * td + float(rng.uniform(0.4, 0.8))
+    sgn = 1.0 if rng.random() < 0.5 else -1.0
+    divx = float(np.clip(tx + sgn * (0.5 * tw + rng.uniform(0.6, 1.1)), -rw / 2 + 0.6, rw / 2 - 0.6))
+    divz = float(rng.uniform(-1.6, -0.7))
+    cred_x, cred_z = -sgn * (rw / 2 - 0.45), float(rng.uniform(-0.8, 1.2))
+    rects = [(tx - tw / 2, tx + tw / 2, tz - td / 2, tz + td / 2),
+             (occ_x - occ_w / 2, occ_x + occ_w / 2, occ_z - occ_d / 2, occ_z + occ_d / 2),
+             (divx - 0.07, divx + 0.07, divz - 0.675, divz + 0.675),
+             (cred_x - 0.275, cred_x + 0.275, cred_z - 0.65, cred_z + 0.65)]
+    crates = []
+    for _ in range(80):
+        if len(crates) >= 3:
+            break
+        s, h = float(rng.uniform(0.30, 0.60)), float(rng.uniform(0.30, 0.70))
+        x, z = float(rng.uniform(-rw / 2 + 0.5, rw / 2 - 0.5)), float(rng.uniform(-rd / 2 + 0.5, rd / 2 - 0.5))
+        r = (x - s / 2, x + s / 2, z - s / 2, z + s / 2)
+        if not any(_overlap(r, q) for q in rects):
+            rects.append(r)
+            crates.append((x, z, s, h))
+    return dict(seed=int(seed), pal=pal, room_w=rw, room_d=rd, room_h=rh, table_x=tx, table_z=tz, table_w=tw, table_d=td,
+                table_top_y=0.75, occ_x=occ_x, occ_z=occ_z, occ_w=occ_w, occ_d=occ_d, occ_h=occ_h, divider_x=divx,
+                divider_z=divz, div_side=sgn, cred_x=cred_x, cred_z=cred_z, crates=crates)
 
 
-def _assemble_synthetic_mesh(spec: Dict, textured: bool, device: torch.device) -> Meshes:
-    """Assemble multi-part indoor scene mesh with optional UV-packed procedural textures."""
+def _assemble_synthetic_mesh(spec: Dict, textured: bool, device: torch.device):
+    """Returns (Meshes, aabbs (n,2,3) in world metres: [lo, hi] of every object)."""
     pal = spec["pal"]
-    tiles = [
-        _make_tile(*pal["floor"], 256),    # 0: floor
-        _make_tile(*pal["wall"], 256),     # 1: walls & divider
-        _make_tile(*pal["table"], 256),    # 2: tables & furniture
-        _make_tile(*pal["accent1"], 256),  # 3: foreground / hero objects
-        _make_tile(*pal["accent2"], 256),  # 4: secondary objects & wall art
-    ]
+    tiles = [_make_tile(*pal[k], 256) for k in ("floor", "wall", "table", "accent1", "accent2")]
     atlas_np, rects = _pack_tiles(tiles, TEX_SIZE) if textured else (None, None)
+    parts, aabbs = [], []
 
-    parts: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]] = []
-
-    def add_part(V: torch.Tensor, F: torch.Tensor, UV: torch.Tensor, tid: int) -> None:
+    def add_part(V, Fc, UV, tid):
         if textured:
             x0, y0, w, h = rects[tid]
-            u = UV[:, 0].clamp(0.0, 1.0)
-            v = UV[:, 1].clamp(0.0, 1.0)
-            U = (x0 + u * w) / float(TEX_SIZE)
-            # PIL top-left origin -> PyTorch3D UV v-axis convention
-            Vv = 1.0 - (y0 + (1.0 - v) * h) / float(TEX_SIZE)
-            UV_mapped = torch.stack([U, Vv], dim=-1)
-        else:
-            UV_mapped = UV
-        parts.append((V, F, UV_mapped, tid))
+            u, v = UV[:, 0].clamp(0.0, 1.0), UV[:, 1].clamp(0.0, 1.0)
+            UV = torch.stack([(x0 + u * w) / float(TEX_SIZE), 1.0 - (y0 + (1.0 - v) * h) / float(TEX_SIZE)], -1)
+        parts.append((V, Fc, UV))
 
-    rw, rd, rh = spec["room_w"], spec["room_d"], spec["room_h"]
-    thick = 0.12
+    def box(center, size, tid, tile=0.5):
+        add_part(*_box_mesh(center, size, device, tile), tid)
+        c, s = np.array(center, float), np.array(size, float)
+        aabbs.append(np.stack([c - 0.5 * s, c + 0.5 * s]))
 
-    # 1. Room enclosure: floor (y in [-thick, 0]), ceiling, 4 walls
-    add_part(*_box_mesh((0.0, -0.5 * thick, 0.0), (rw + 2 * thick, thick, rd + 2 * thick), device), 0)
-    add_part(*_box_mesh((0.0, rh + 0.5 * thick, 0.0), (rw + 2 * thick, thick, rd + 2 * thick), device), 1)
-    add_part(*_box_mesh((0.0, 0.5 * rh, -0.5 * rd - 0.5 * thick), (rw, rh, thick), device), 1)
-    add_part(*_box_mesh((0.0, 0.5 * rh, +0.5 * rd + 0.5 * thick), (rw, rh, thick), device), 1)
-    add_part(*_box_mesh((-0.5 * rw - 0.5 * thick, 0.5 * rh, 0.0), (thick, rh, rd), device), 1)
-    add_part(*_box_mesh((+0.5 * rw + 0.5 * thick, 0.5 * rh, 0.0), (thick, rh, rd), device), 1)
+    def cyl(base, r, h, segs, tid):
+        add_part(*_cylinder_mesh(base, r, h, segs, device), tid)
+        c, s = np.array([base[0], base[1] + 0.5 * h, base[2]], float), np.array([2 * r, h, 2 * r], float)
+        aabbs.append(np.stack([c - 0.5 * s, c + 0.5 * s]))
 
-    # 2. Architectural partition & wall-mounted display frame (creates rich 3D depth cues)
-    add_part(*_box_mesh((spec["divider_x"], 0.5 * rh, spec["divider_z"]), (0.14, rh, 1.35), device), 1)
-    add_part(*_box_mesh((spec["table_x"], 1.55, spec["back_wall_z"] + 0.05), (1.50, 0.90, 0.06), device), 4)
-    add_part(*_box_mesh((spec["divider_x"] - 0.10, 1.45, spec["divider_z"] + 0.15), (0.05, 0.70, 0.70), device), 3)
-
-    # 3. Main table: top slab + 4 legs + side apron
-    ty = spec["table_top_y"]
-    slab_h = 0.06
-    tx, tz, tw, td = spec["table_x"], spec["table_z"], spec["table_w"], spec["table_d"]
-    add_part(*_box_mesh((tx, ty - 0.5 * slab_h, tz), (tw, slab_h, td), device), 2)
-    leg_h = ty - slab_h
-    lx = 0.5 * tw - 0.10
-    lz = 0.5 * td - 0.10
+    rw, rd, rh, th = spec["room_w"], spec["room_d"], spec["room_h"], 0.12
+    box((0, -0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 0, 1.0)                    # floor
+    box((0, rh + 0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 1, 1.0)                # ceiling
+    box((0, 0.5 * rh, -0.5 * rd - 0.5 * th), (rw, rh, th), 1, 1.0)                    # walls
+    box((0, 0.5 * rh, +0.5 * rd + 0.5 * th), (rw, rh, th), 1, 1.0)
+    box((-0.5 * rw - 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0)
+    box((+0.5 * rw + 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0)
+    tx, tz, tw, td, ty = spec["table_x"], spec["table_z"], spec["table_w"], spec["table_d"], spec["table_top_y"]
+    dx, dz = spec["divider_x"], spec["divider_z"]
+    box((dx, 0.5 * rh, dz), (0.14, rh, 1.35), 1, 1.0)                                 # partition
+    box((tx, 1.55, -0.5 * rd + 0.03), (1.50, 0.90, 0.06), 4)                          # wall frame, touching the wall
+    side = 1.0 if tx > dx else -1.0
+    box((dx + side * (0.07 + 0.025), 1.45, dz + 0.15), (0.05, 0.70, 0.70), 3)         # panel touching the partition
+    slab = 0.06
+    box((tx, ty - 0.5 * slab, tz), (tw, slab, td), 2)                                 # table
+    lh, lx, lz = ty - slab, 0.5 * tw - 0.10, 0.5 * td - 0.10
     for sx in (-lx, lx):
         for sz in (-lz, lz):
-            add_part(*_box_mesh((tx + sx, 0.5 * leg_h, tz + sz), (0.07, leg_h, 0.07), device), 2)
+            box((tx + sx, 0.5 * lh, tz + sz), (0.07, lh, 0.07), 2)
+    box((tx - 0.35, ty + 0.11, tz - 0.08), (0.26, 0.22, 0.24), 3)
+    box((tx + 0.35, ty + 0.08, tz + 0.05), (0.34, 0.16, 0.22), 4)
+    cyl((tx + 0.05, ty, tz - 0.14), 0.11, 0.28, 20, 3)
+    cyl((tx + 0.52, ty, tz - 0.16), 0.08, 0.19, 16, 4)
+    box((spec["occ_x"], 0.5 * spec["occ_h"], spec["occ_z"]), (spec["occ_w"], spec["occ_h"], spec["occ_d"]), 3)  # occluder
+    cx, cz = spec["cred_x"], spec["cred_z"]
+    box((cx, 0.45, cz), (0.55, 0.90, 1.30), 2)                                        # credenza
+    box((cx, 1.02, cz - 0.3), (0.24, 0.24, 0.24), 4)
+    cyl((cx, 0.90, cz + 0.4), 0.13, 0.32, 18, 3)
+    for k, (x, z, s, h) in enumerate(spec["crates"]):                                 # floor clutter
+        box((x, 0.5 * h, z), (s, h, s), 3 if k % 2 == 0 else 4)
 
-    # 4. Objects on top of table (multi-scale geometry: boxes + cylinders)
-    add_part(*_box_mesh((tx - 0.35, ty + 0.11, tz - 0.08), (0.26, 0.22, 0.24), device), 3)
-    add_part(*_box_mesh((tx + 0.35, ty + 0.08, tz + 0.05), (0.34, 0.16, 0.22), device), 4)
-    add_part(*_cylinder_approx_mesh((tx + 0.05, ty, tz - 0.14), radius=0.11, height=0.28, segs=20, device=device), 3)
-    add_part(*_cylinder_approx_mesh((tx + 0.52, ty, tz - 0.16), radius=0.08, height=0.19, segs=16, device=device), 4)
-
-    # 5. Foreground occluder pillar/cabinet (for S2 near/occlusion & S1 parallax)
-    add_part(*_box_mesh((spec["occ_x"], 0.5 * spec["occ_h"], spec["occ_z"]), (0.38, spec["occ_h"], 0.28), device), 3)
-
-    # 6. Side credenza / shelf unit (for S3 wide/far view & S5 large yaw)
-    add_part(*_box_mesh((-1.45, 0.45, -0.35), (0.55, 0.90, 1.30), device), 2)
-    add_part(*_box_mesh((-1.45, 1.02, -0.35), (0.24, 0.24, 0.24), device), 4)
-    add_part(*_cylinder_approx_mesh((-1.45, 0.90, 0.05), radius=0.13, height=0.32, segs=18, device=device), 3)
-
-    Vs, Fs, UVs, offset = [], [], [], 0
-    for V, F, UV, _ in parts:
-        Vs.append(V)
-        Fs.append(F + offset)
-        UVs.append(UV)
-        offset += V.shape[0]
-
-    V_all = torch.cat(Vs, dim=0)
-    F_all = torch.cat(Fs, dim=0)
+    Vs, Fs, UVs, off = [], [], [], 0
+    for V, Fc, UV in parts:
+        Vs.append(V); Fs.append(Fc + off); UVs.append(UV); off += V.shape[0]
+    V_all, F_all = torch.cat(Vs), torch.cat(Fs)
     if not textured:
-        return Meshes([V_all], [F_all])
-
-    UV_all = torch.cat(UVs, dim=0)
-    atlas_tensor = torch.from_numpy(atlas_np).to(device).float().div_(255.0)[None]
-    textures = TexturesUV(maps=atlas_tensor, faces_uvs=[F_all], verts_uvs=[UV_all])
-    return Meshes([V_all], [F_all], textures=textures)
+        return Meshes([V_all], [F_all]), np.stack(aabbs)
+    atlas = torch.from_numpy(atlas_np).to(device).float().div_(255.0)[None]
+    return (Meshes([V_all], [F_all], textures=TexturesUV(maps=atlas, faces_uvs=[F_all], verts_uvs=[torch.cat(UVs)])),
+            np.stack(aabbs))
 
 
 def _build_free_candidates(Pn: torch.Tensor, Nn: torch.Tensor, k: float, rng: np.random.Generator) -> np.ndarray:
-    """Sample valid eye-height positions inside the room with clearance from surfaces."""
+    """Standing positions: floor points (upward normals at the lowest level), eye height EYE_H above the floor, with
+    clearance from every surface (3D) AND from every object that reaches eye level (2D) -- so no camera hovers
+    above a table or inside furniture."""
     y = Pn[:, 1]
-    horiz = Nn[:, 1].abs() > 0.85
-    if int(horiz.sum()) < 50:
-        # Fallback grid if normals are scarce
-        xs = np.linspace(-1.4, 1.4, 15) * k
-        zs = np.linspace(-0.2, 1.6, 15) * k
-        xx, zz = np.meshgrid(xs, zs, indexing="ij")
-        yy = np.full_like(xx, 1.45 * k)
-        return np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=1).astype(np.float32)
-
-    floor_y = float(torch.quantile(y[horiz], 0.05))
-    on_floor = horiz & ((y - floor_y).abs() < 0.12 * k)
-    fp = Pn[on_floor].cpu().numpy()
-    if len(fp) == 0:
-        fp = Pn.cpu().numpy()
-
-    obst = Pn[y > floor_y + 0.10 * k].cpu().numpy()
-    tree = cKDTree(obst if len(obst) > 0 else Pn.cpu().numpy())
-
-    cands_list: List[np.ndarray] = []
+    up = Nn[:, 1] > 0.85
+    if int(up.sum()) < 50:
+        raise RuntimeError("scene has no floor")
+    floor_y = float(torch.quantile(y[up], 0.02))
+    fp = Pn[up & ((y - floor_y).abs() < 0.05 * k)].cpu().numpy()
+    P = Pn.cpu().numpy()
+    obst = P[P[:, 1] > floor_y + 0.10 * k]
+    tree3 = cKDTree(obst)
+    low = obst[obst[:, 1] < floor_y + EYE_H[1] * k]
+    tree2 = cKDTree(low[:, [0, 2]]) if len(low) else None
     for clear in (CLEARANCE, 0.25, 0.15):
         eyes = fp.copy()
         eyes[:, 1] = floor_y + rng.uniform(*EYE_H, size=len(fp)) * k
-        dist, _ = tree.query(eyes)
-        ok = dist >= clear * k
+        ok = tree3.query(eyes)[0] >= clear * k
+        if tree2 is not None:
+            ok &= tree2.query(eyes[:, [0, 2]])[0] >= clear * k
         if int(ok.sum()) >= 40:
-            cands_list.append(eyes[ok])
-            break
-    if not cands_list:
-        cands_list.append(fp)
-
-    cands = np.concatenate(cands_list, axis=0)
-    if len(cands) > 4000:
-        cands = cands[rng.choice(len(cands), 4000, replace=False)]
-    return cands.astype(np.float32)
+            c = eyes[ok]
+            if len(c) > 4000:
+                c = c[rng.choice(len(c), 4000, replace=False)]
+            return c.astype(np.float32)
+    raise RuntimeError("no free camera positions")
 
 
-# ======================================================================================
-# Public scene API (compatible with scene.py)
-# ======================================================================================
 @functools.lru_cache(maxsize=2)
 def make_scene(seed: int, textured: bool = True) -> Dict:
-    """Build and normalize synthetic scene `seed`.
-    Returns dict with keys: mesh, center, rad, pts, unit, cands, spec."""
+    """Build and normalise scene `seed` (bounding radius NORM_RAD).
+    Keys: mesh, center, rad, pts, unit (scene units per metre), cands, focus, spec, aabbs, tree, floor_y."""
     spec = _scene_spec(seed)
-    mesh = _assemble_synthetic_mesh(spec, textured=textured, device=dev)
-
+    mesh, aabbs_w = _assemble_synthetic_mesh(spec, textured=textured, device=dev)
     torch.manual_seed(int(seed))
     P, Nn = sample_points_from_meshes(mesh, 200_000, return_normals=True)
     P, Nn = P[0], Nn[0]
-
-    lo = torch.quantile(P, 0.02, dim=0)
-    hi = torch.quantile(P, 0.98, dim=0)
+    lo, hi = torch.quantile(P, 0.02, dim=0), torch.quantile(P, 0.98, dim=0)
     center = 0.5 * (lo + hi)
     rad = float(torch.quantile((P - center).norm(dim=1), 0.99))
     if not math.isfinite(rad) or rad <= 1e-6:
         raise RuntimeError(f"synthetic scene {seed} has degenerate radius {rad}")
-
     scale = NORM_RAD / rad
     V_norm = (mesh.verts_packed() - center) * scale
-    F_norm = mesh.faces_packed()
-    if textured and mesh.textures is not None:
-        mesh_norm = Meshes([V_norm], [F_norm], mesh.textures)
-    else:
-        mesh_norm = Meshes([V_norm], [F_norm])
-
+    mesh_norm = Meshes([V_norm], [mesh.faces_packed()], mesh.textures) if (textured and mesh.textures is not None) \
+        else Meshes([V_norm], [mesh.faces_packed()])
     Pn = (P - center) * scale
-    rng = np.random.default_rng(int(seed))
-    cands = _build_free_candidates(Pn, Nn, scale, rng)
-
-    # Focus point in normalized scene coordinates (near table center / hero objects)
-    focus_w = torch.tensor(
-        [spec["table_x"], spec["table_top_y"] + 0.12, spec["table_z"]],
-        dtype=torch.float32,
-        device=dev,
-    )
-    focus_norm = ((focus_w - center) * scale).cpu().numpy().astype(np.float32)
-
-    return dict(
-        mesh=mesh_norm,
-        center=torch.zeros(3, dtype=torch.float32, device=dev),
-        rad=float(NORM_RAD),
-        pts=Pn[:2048].contiguous(),
-        unit=float(scale),
-        cands=cands,
-        focus=focus_norm,
-        spec=spec,
-    )
+    cands = _build_free_candidates(Pn, Nn, scale, np.random.default_rng(int(seed)))
+    c_np = center.cpu().numpy()
+    aabbs = ((aabbs_w - c_np[None, None]) * scale).astype(np.float32)
+    focus_w = np.array([spec["table_x"], spec["table_top_y"] + 0.12, spec["table_z"]], np.float32)
+    focus = ((focus_w - c_np) * scale).astype(np.float32)
+    floor_y = float(torch.quantile(Pn[:, 1][Nn[:, 1] > 0.85], 0.02))
+    return dict(mesh=mesh_norm, center=torch.zeros(3, device=dev), rad=float(NORM_RAD), pts=Pn[:2048].contiguous(),
+                unit=float(scale), cands=cands, focus=focus, spec=spec, aabbs=aabbs, floor_y=floor_y,
+                tree=cKDTree(Pn.cpu().numpy()))
 
 
 # ======================================================================================
@@ -555,7 +442,6 @@ def _depth_ok(mesh: Meshes, cam: Dict[str, torch.Tensor], unit: float, bs: int =
 def _pre_ok(cam: Dict[str, torch.Tensor], sc: Dict) -> torch.Tensor:
     return _depth_ok(sc["mesh"], cam, sc["unit"])
 
-
 # ======================================================================================
 # Camera sampling & deterministic scenario generators
 # ======================================================================================
@@ -573,35 +459,37 @@ def _angles_from_vec(v: np.ndarray) -> Tuple[float, float]:
 
 
 def sample_gt(rng: np.random.Generator, sc: Dict) -> Dict[str, torch.Tensor]:
-    """Sample a valid interior GT camera looking toward the scene's focal region."""
-    cands = sc["cands"]
-    focus = sc.get("focus", np.zeros(3, dtype=np.float32))
-    for _ in range(100):
+    """Sample a VALID interior GT camera looking toward the scene's focal region (raises instead of silently falling
+    back to an unvalidated camera)."""
+    cands, focus = sc["cands"], sc["focus"]
+    for _ in range(500):
         eye = cands[int(rng.integers(len(cands)))]
-        jitter = rng.normal(0.0, 0.12 * sc["unit"], size=3)
-        tgt = focus + jitter
+        tgt = focus + rng.normal(0.0, 0.12 * sc["unit"], size=3)
         yaw, pitch = _angles_from_vec(tgt - eye)
         pitch = float(np.clip(pitch + rng.normal(0.0, math.radians(4.0)), -0.45, 0.45))
         tgt = eye + _dir_from_angles(yaw, pitch)
         fov = math.radians(float(rng.uniform(58.0, 76.0)))
         roll = float(rng.normal(0.0, math.radians(2.0)))
         f = 0.5 * IMG / math.tan(0.5 * fov)
-        cam = dict(
-            K=make_K(to_tensor([f])),
-            R=look_at_R(to_tensor(eye)[None], to_tensor(tgt)[None], to_tensor([roll])),
-            t=to_tensor(eye)[None],
-        )
-        if bool(_pre_ok(cam, sc)[0]):
+        cam = dict(K=make_K(to_tensor([f])),
+                   R=look_at_R(to_tensor(eye)[None], to_tensor(tgt)[None], to_tensor([roll])),
+                   t=to_tensor(eye)[None])
+        if bool(cam_valid(cam, sc)[0]):
             return cam
-    # Deterministic fallback camera
-    eye = cands[0]
-    tgt = focus
-    f = 0.5 * IMG / math.tan(math.radians(32.0))
-    return dict(
-        K=make_K(to_tensor([f])),
-        R=look_at_R(to_tensor(eye)[None], to_tensor(tgt)[None], to_tensor([0.0])),
-        t=to_tensor(eye)[None],
-    )
+    raise RuntimeError(f"no valid GT camera for scene {sc['spec']['seed']}")
+
+
+@torch.no_grad()
+def cam_valid(cam: Dict[str, torch.Tensor], sc: Dict, clear: float = EYE_CLEAR) -> torch.Tensor:
+    """(B,) bool: depth statistics OK (as for GT cameras) AND eye >= `clear` metres from every surface AND eye not
+    inside any object."""
+    ok = _pre_ok(cam, sc)
+    eye = cam["t"].detach().cpu().numpy().astype(np.float64)
+    far = sc["tree"].query(eye)[0] >= clear * sc["unit"]
+    lo, hi = sc["aabbs"][:, 0], sc["aabbs"][:, 1]
+    inside = ((eye[:, None, :] > lo[None]) & (eye[:, None, :] < hi[None])).all(-1)
+    # the room shell boxes contain only the wall thickness, so any hit means the eye left the room / entered a solid
+    return ok & torch.as_tensor(far & ~inside.any(1), device=ok.device)
 
 
 def sample_random_cams(rng: np.random.Generator, n: int, gt: Dict[str, torch.Tensor], sc: Dict):
@@ -637,128 +525,90 @@ def sample_random_cams(rng: np.random.Generator, n: int, gt: Dict[str, torch.Ten
     return cam, s
 
 
-def build_scenario_cams(
-    scenario: str,
-    gt: Dict[str, torch.Tensor],
-    sc: Dict,
-    n_cams_: int = 10,
-    seed: int = 0,
-) -> Dict[str, np.ndarray]:
-    """Deterministically construct `n_cams_` engineered cameras for a given scenario
-    (S0, S1, S2, S3, S4a, S4b, S4c, S5) relative to `gt`.
-    Returns arrays: eye (N,3), yaw (N,), pitch (N,), f (N,), lf (N,)."""
+def _gt_roll(gt: Dict[str, torch.Tensor]) -> float:
+    eye, fwd = gt["t"][:1], gt["R"][:1, :, 2]
+    R0 = look_at_R(eye, eye + fwd, torch.zeros(1, device=eye.device))
+    M = R0.transpose(1, 2) @ gt["R"][:1]
+    return float(torch.atan2(M[0, 1, 0], M[0, 0, 0]))
+
+
+def build_scenario_cams(scenario: str, gt: Dict[str, torch.Tensor], sc: Dict, n_cams_: int = 10,
+                        seed: int = 0) -> Dict[str, np.ndarray]:
+    """Generate `n_cams_` PROPOSAL cameras of scenario S0..S5 around the single GT camera `gt` (difficulty spread over
+    the proposals; random sign / magnitude). Nothing is assumed to hold here: validity (cam_valid) and the scenario
+    criteria (NSO, occlusion, distance ratio, ... see exp8.SCEN_RULES) are checked on the rendered depth maps.
+
+    Returns arrays eye (N,3), yaw, pitch, f, lf (log focal ratio), roll, zref (N,) [scene units]."""
     rng = np.random.default_rng(int(seed))
-    unit = float(sc["unit"])
-    cands = sc["cands"]
+    unit, cands = float(sc["unit"]), sc["cands"]
     eye0 = gt["t"][0].cpu().numpy().astype(np.float64)
     R0 = gt["R"][0].cpu().numpy().astype(np.float64)
-    fwd0 = R0[:, 2]
-    right0 = R0[:, 0]
+    fwd0, right0 = R0[:, 2], R0[:, 0]
+    fwd_h = np.array([fwd0[0], 0.0, fwd0[2]])
+    fwd_h /= max(np.linalg.norm(fwd_h), 1e-8)
     f0 = float(gt["K"][0, 0, 0])
+    fov0 = 2.0 * math.atan(0.5 * IMG / f0)
     yaw0, pitch0 = _angles_from_vec(fwd0)
-    focus = sc.get("focus", eye0 + 1.5 * unit * fwd0).astype(np.float64)
+    focus = sc["focus"].astype(np.float64)
+    zref = max(float(np.linalg.norm(focus - eye0)), 0.8 * unit)
+    roll_gt = _gt_roll(gt)
 
-    # Estimate reference depth Z along GT forward axis
-    z_ref = max(float(np.linalg.norm(focus - eye0)), 0.8 * unit)
+    def snap(p):
+        return cands[int(np.argmin(np.linalg.norm(cands - p.astype(np.float32), axis=1)))].astype(np.float64)
 
-    eyes = np.zeros((n_cams_, 3), dtype=np.float64)
-    yaws = np.zeros(n_cams_, dtype=np.float64)
-    pitches = np.zeros(n_cams_, dtype=np.float64)
-    lfs = np.zeros(n_cams_, dtype=np.float64)
-
+    eyes = np.zeros((n_cams_, 3)); yaws = np.zeros(n_cams_); pitches = np.zeros(n_cams_)
+    lfs = np.zeros(n_cams_); rolls = np.zeros(n_cams_)
     for i in range(n_cams_):
-        alpha = (i + 0.5) / max(1, n_cams_)
-        if scenario == "S0":
-            # Tiny perturbation control around GT
-            delta = rng.normal(0.0, 0.025 * unit, size=3)
-            eyes[i] = eye0 + delta
-            yaws[i] = yaw0 + rng.uniform(-2.0, 2.0) * math.pi / 180.0
-            pitches[i] = np.clip(pitch0 + rng.uniform(-2.0, 2.0) * math.pi / 180.0, -0.65, 0.65)
+        al = float(np.clip((i + rng.uniform(0.0, 1.0)) / n_cams_, 0.0, 1.0))       # difficulty in [0,1]
+        sg = -1.0 if rng.random() < 0.5 else 1.0
+        rn = math.radians(1.0 if scenario == "S0" else 3.0)
+        if scenario == "S0":                      # control: tiny perturbation
+            eyes[i] = eye0 + rng.normal(0.0, 0.025 * unit, 3)
+            yaws[i] = yaw0 + rng.uniform(-2, 2) * math.pi / 180
+            pitches[i] = pitch0 + rng.uniform(-2, 2) * math.pi / 180
             lfs[i] = rng.uniform(-0.02, 0.02)
-
-        elif scenario == "S1":
-            # Strafe + turn while keeping fixation point `p_fix` in view
-            p_fix = eye0 + z_ref * fwd0
-            sign = -1.0 if (i % 2 == 0) else 1.0
-            shift_mag = (0.25 + 0.35 * alpha) * z_ref
-            cand_eye = eye0 + sign * shift_mag * right0 + rng.normal(0.0, 0.04 * unit, size=3)
-            # Snap to nearest free candidate if available
-            idx_near = int(np.argmin(np.linalg.norm(cands - cand_eye.astype(np.float32), axis=1)))
-            eyes[i] = cands[idx_near].astype(np.float64)
-            y, p = _angles_from_vec(p_fix - eyes[i])
-            yaws[i] = y
-            pitches[i] = np.clip(p, -0.65, 0.65)
+        elif scenario == "S1":                    # strafe + turn, fixation point kept in view (same surface)
+            p_fix = eye0 + zref * fwd0
+            eyes[i] = snap(eye0 + sg * (0.20 + 0.50 * al) * zref * right0 + rng.normal(0, 0.04 * unit, 3))
+            yaws[i], pitches[i] = _angles_from_vec(p_fix - eyes[i])
             lfs[i] = rng.uniform(-0.04, 0.04)
-
-        elif scenario == "S2":
-            # Near camera with strong view/occlusion change near foreground objects
-            near_target = focus + 0.25 * unit * np.array([math.cos(2 * math.pi * alpha), 0.0, math.sin(2 * math.pi * alpha)])
-            cand_eye = near_target - 0.55 * unit * fwd0
-            idx_near = int(np.argmin(np.linalg.norm(cands - cand_eye.astype(np.float32), axis=1)))
-            eyes[i] = cands[idx_near].astype(np.float64)
+        elif scenario == "S2":                    # camera close to the focus region, strong viewpoint change
+            ang = rng.uniform(0, 2 * math.pi)
+            tgt = focus + rng.uniform(0.5, 1.5) * 0.25 * unit * np.array([math.cos(ang), 0.0, math.sin(ang)])
+            eyes[i] = snap(tgt - rng.uniform(0.7, 1.4) * 0.55 * unit * fwd_h)
             y, p = _angles_from_vec(focus - eyes[i])
-            yaws[i] = y + rng.uniform(-4.0, 4.0) * math.pi / 180.0
-            pitches[i] = np.clip(p + rng.uniform(-4.0, 4.0) * math.pi / 180.0, -0.65, 0.65)
+            yaws[i] = y + rng.uniform(-4, 4) * math.pi / 180
+            pitches[i] = p + rng.uniform(-4, 4) * math.pi / 180
             lfs[i] = 0.0
-
-        elif scenario == "S3":
-            # Farther camera viewing a large shared surface region
-            far_target = focus
-            cand_eye = far_target - 1.35 * z_ref * fwd0 + ((alpha - 0.5) * 0.4 * unit) * right0
-            idx_near = int(np.argmin(np.linalg.norm(cands - cand_eye.astype(np.float32), axis=1)))
-            eyes[i] = cands[idx_near].astype(np.float64)
-            y, p = _angles_from_vec(far_target - eyes[i])
-            yaws[i] = y
-            pitches[i] = np.clip(p, -0.65, 0.65)
+        elif scenario == "S3":                    # farther camera, large shared surface
+            back = zref * rng.uniform(1.25, 1.90)
+            eyes[i] = snap(focus - back * fwd_h + rng.uniform(-0.3, 0.3) * unit * right0)
+            yaws[i], pitches[i] = _angles_from_vec(focus - eyes[i])
             lfs[i] = rng.uniform(-0.04, 0.04)
-
-        elif scenario == "S4a":
-            # Focal length change only (eye and orientation fixed)
+        elif scenario == "S4a":                   # focal length only (eye and orientation identical to GT)
+            eyes[i], yaws[i], pitches[i] = eye0, yaw0, pitch0
+            lfs[i] = sg * (0.25 + 0.25 * al)
+        elif scenario == "S4b":                   # dolly-zoom, both directions: f' = f (1 - m/Z) keeps depth Z framed
+            m = (2 * al - 1) * 0.35 * zref
+            eyes[i], yaws[i], pitches[i] = eye0 + m * fwd0, yaw0, pitch0
+            lfs[i] = math.log(max(1.0 - m / zref, 0.35))
+        elif scenario == "S4c":                   # dolly-zoom + lateral strafe + small yaw
+            m = (2 * al - 1) * 0.30 * zref
+            eyes[i] = eye0 + m * fwd0 + sg * rng.uniform(0.10, 0.25) * zref * right0
+            yaws[i], pitches[i] = yaw0 + sg * rng.uniform(2, 6) * math.pi / 180, pitch0
+            lfs[i] = math.log(max(1.0 - m / zref, 0.40))
+        elif scenario == "S5":                    # large yaw about the GT eye, expressed as a fraction of the FOV
             eyes[i] = eye0
-            yaws[i] = yaw0
-            pitches[i] = pitch0
-            sign = -1.0 if (i % 2 == 0) else 1.0
-            lfs[i] = sign * (0.25 + 0.25 * alpha)
-
-        elif scenario == "S4b":
-            # Dolly-zoom: move along forward axis and scale focal length so reference depth Z stays framed
-            m = (-0.35 + 0.65 * alpha) * min(0.6 * z_ref, 0.5 * unit)
-            m = float(np.clip(m, -0.4 * z_ref, 0.4 * z_ref))
-            eyes[i] = eye0 + m * fwd0
-            yaws[i] = yaw0
-            pitches[i] = pitch0
-            lfs[i] = math.log(max(1.0 - m / z_ref, 0.35))
-
-        elif scenario == "S4c":
-            # Dolly-zoom + lateral strafe + small yaw change
-            m = (-0.25 + 0.50 * alpha) * min(0.5 * z_ref, 0.45 * unit)
-            sign = -1.0 if (i % 2 == 0) else 1.0
-            eyes[i] = eye0 + m * fwd0 + sign * (0.18 * unit) * right0
-            yaws[i] = yaw0 + sign * 4.0 * math.pi / 180.0
-            pitches[i] = pitch0
-            lfs[i] = math.log(max(1.0 - m / z_ref, 0.40))
-
-        elif scenario == "S5":
-            # Large yaw rotations around GT eye
-            yaw_steps = [20.0, 35.0, 50.0, 70.0, 90.0]
-            deg = yaw_steps[i % len(yaw_steps)]
-            sign = -1.0 if ((i // len(yaw_steps)) % 2 == 0) else 1.0
-            eyes[i] = eye0
-            yaws[i] = yaw0 + sign * math.radians(deg)
-            pitches[i] = np.clip(pitch0 + rng.uniform(-8.0, 8.0) * math.pi / 180.0, -0.65, 0.65)
+            yaws[i] = yaw0 + sg * rng.uniform(0.25, 0.85) * fov0
+            pitches[i] = pitch0 + rng.uniform(-8, 8) * math.pi / 180
             lfs[i] = 0.0
-
         else:
             raise ValueError(f"Unknown scenario '{scenario}'")
-
-    fs = f0 * np.exp(lfs)
-    return dict(
-        eye=eyes.astype(np.float32),
-        yaw=yaws.astype(np.float32),
-        pitch=pitches.astype(np.float32),
-        f=fs.astype(np.float32),
-        lf=lfs.astype(np.float32),
-    )
+        pitches[i] = float(np.clip(pitches[i], -0.65, 0.65))
+        rolls[i] = roll_gt + rng.normal(0.0, rn)
+    return dict(eye=eyes.astype(np.float32), yaw=yaws.astype(np.float32), pitch=pitches.astype(np.float32),
+                f=(f0 * np.exp(lfs)).astype(np.float32), lf=lfs.astype(np.float32), roll=rolls.astype(np.float32),
+                zref=np.full(n_cams_, zref, np.float32))
 
 
 def build_scene_data(seed: int, n_cams_: int = 16) -> Dict:
@@ -774,7 +624,7 @@ def build_scene_data(seed: int, n_cams_: int = 16) -> Dict:
         tries += 1
         m = max(8, 2 * (n_cams_ - have))
         c, s = sample_random_cams(rng, m, gt, sc)
-        ok = _pre_ok(c, sc).nonzero()[:, 0]
+        ok = cam_valid(c, sc).nonzero()[:, 0]
         if len(ok) == 0:
             continue
         ok_np = ok.cpu().numpy()[: n_cams_ - have]

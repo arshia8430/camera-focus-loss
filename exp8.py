@@ -33,7 +33,9 @@ from optim import chosen_losses, load_best_lr
 from synth_scene import (MIN_MED, MIN_NEAR, ZNEAR, build_scenario_cams, make_scene, render_batch, sample_gt,
                          to_p3d)
 from utils import cat_cams, holm, idx_cams, look_at_R, make_K, n_cams, pose_errors, to_tensor
-
+from pytorch3d.renderer import MeshRasterizer, RasterizationSettings
+from pytorch3d.structures import Meshes
+from pytorch3d.utils import cameras_from_opencv_projection
 # ======================================================================================
 # Constants
 # ======================================================================================

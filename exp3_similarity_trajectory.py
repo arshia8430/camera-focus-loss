@@ -21,7 +21,7 @@ from utils import boot_ci, embed, idx_cams, run_stages, subset_D
 
 SNAP_EVERY = 50
 N_SNAP = T_STEPS // SNAP_EVERY + 1          # steps 0, 50, ..., 500
-CAMS_PER_SCENE = 80
+CAMS_PER_SCENE = 20
 SUBSET_SEED = 123
 
 

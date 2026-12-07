@@ -13,8 +13,8 @@ def inspect(root):
     S = json.load(open(os.path.join(root, "structure.json")))
     raw = json.load(open(os.path.join(root, "labels.json")))
     print("structure keys:", list(S.keys()), "| rooms", len(S["rooms"]), "walls", len(S["walls"]), "holes", len(S["holes"]))
-    first = raw[0] if isinstance(raw, list) else raw
-    print("labels.json first entry:", json.dumps(first)[:400])
+    print("labels.json key sets (count x keys, one example):")
+    print(sg.key_summary(raw))
     L = sg.parse_labels(raw)
     cnt = collections.Counter(o["label"] for o in L)
     kept = collections.Counter(o["label"] for o in L if sg.keep_object(o))

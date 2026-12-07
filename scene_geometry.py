@@ -94,25 +94,64 @@ def build_shell(S: dict):
 # ---------------------------------------------------------------------------------------------------------------------
 # labels.json -> list of {label, corners (8,3)}
 # ---------------------------------------------------------------------------------------------------------------------
-def _pts(bb) -> np.ndarray:
-    if isinstance(bb, dict):
-        bb = bb.get("corners") or bb.get("points") or list(bb.values())
-    a = [[p["x"], p["y"], p["z"]] if isinstance(p, dict) else list(p) for p in bb]
-    return np.asarray(a, float).reshape(-1, 3)
+def _points(v) -> Optional[np.ndarray]:
+    """Try to read `v` as the corners of a 3D box: list of >=4 points ({x,y,z} dicts or [x,y,z] lists), or {min, max}."""
+    try:
+        if isinstance(v, dict):
+            if "min" in v and "max" in v:
+                lo, hi = np.asarray(v["min"], float), np.asarray(v["max"], float)
+                return np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
+            v = v.get("corners") or v.get("points")
+        if not isinstance(v, (list, tuple)) or len(v) < 4:
+            return None
+        P = np.asarray([[p["x"], p["y"], p["z"]] if isinstance(p, dict) else list(p) for p in v], float)
+        return P if P.ndim == 2 and P.shape[1] == 3 and np.isfinite(P).all() else None
+    except Exception:
+        return None
+
+
+_NOT_BOX_KEYS = ("room_box",)          # boxes of rooms, not of objects
+
+
+def key_summary(L, n_examples: int = 1) -> str:
+    """Histogram of key sets in a raw labels.json (for diagnosing an unknown format)."""
+    import collections
+    if isinstance(L, dict):
+        L = L.get("objects") or L.get("labels") or list(L.values())
+    groups = collections.defaultdict(list)
+    for o in L:
+        groups[tuple(sorted(o.keys())) if isinstance(o, dict) else ("<" + type(o).__name__ + ">",)].append(o)
+    lines = []
+    for k, v in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        lines.append(f"  {len(v):5d} x keys {list(k)}   e.g. {json.dumps(v[0])[:260]}")
+    return "\n".join(lines)
 
 
 def parse_labels(L) -> List[dict]:
+    """Objects with a readable 3D box. Entries without a box (structural items, rooms, ...) are skipped; raises only
+    when NO entry has a box, with a summary of what the file contains."""
+    raw = L
     if isinstance(L, dict):
         L = L.get("objects") or L.get("labels") or list(L.values())
     out = []
     for o in L:
-        bb = o.get("bounding_box", o.get("bbox", o.get("box")))
-        if bb is None:
-            raise KeyError(f"labels.json entry without bounding_box/bbox/box; keys = {list(o.keys())}")
-        P = _pts(bb)
-        if len(P) < 4:
+        if not isinstance(o, dict):
             continue
-        out.append(dict(label=str(o.get("label", o.get("category", "object"))), corners=P))
+        P = None
+        for k in ("bounding_box", "bbox", "box", "obb", "aabb", "box3d"):
+            if k in o:
+                P = _points(o[k])
+                break
+        if P is None:
+            for k, v in o.items():
+                if k not in _NOT_BOX_KEYS and k not in ("ins_id", "label", "category"):
+                    P = _points(v)
+                    if P is not None:
+                        break
+        if P is not None:
+            out.append(dict(label=str(o.get("label", o.get("category", "object"))), corners=P))
+    if not out:
+        raise KeyError("labels.json: no entry with a readable 3D box. Key sets found:\n" + key_summary(raw))
     return out
 
 

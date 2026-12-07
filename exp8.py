@@ -37,7 +37,7 @@ from config import (CFG, IMG, LOGF_T, LR_GRID, ROT_T, T_SCALE, TEST_SCENES, TRAN
                     seed_all, set_results_dir)
 from losses import LOSSES, LOSS_GROUP
 from optim import best_lr_table, chosen_losses, metrics_from_record
-from synth_scene import ZNEAR, build_scenario_cams, cam_valid, make_scene, render_batch, sample_gt
+from sc import ZNEAR, build_scenario_cams, cam_valid, make_scene, render_batch, sample_gt
 from utils import cat_cams, embed, holm, idx_cams, look_at_R, make_K, n_cams, pose_errors, to_tensor
 from pytorch3d.renderer import MeshRasterizer, RasterizationSettings
 from pytorch3d.utils import cameras_from_opencv_projection

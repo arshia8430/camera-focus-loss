@@ -33,8 +33,12 @@ GRID_STEP = 0.10                 # [m]
 CUT_TYPES = ("DOOR", "HOLE")     # openings that are cut out of the walls (WINDOW stays closed: nothing behind it)
 # labels that are NOT turned into obstacles / focus objects (they are walls, openings or flat covers); check the label
 # vocabulary of your scenes with `python build_index.py --inspect <scene_dir>` and edit if needed.
-EXCLUDE_LABEL = ("wall", "floor", "ceiling", "door", "window", "curtain", "opening", "doorway", "rug", "carpet")
-OBJ_VOL = (0.03, 12.0)           # focus objects: bounding-box volume range [m^3]
+EXCLUDE_LAST = ("wall", "floor", "ceiling", "door", "window", "curtain", "opening", "doorway", "rug", "carpet")
+EXCLUDE_PHRASE = ("door frame", "window frame", "door opening")      # an excluded label = its LAST word (so "floor lamp" stays)
+EXCLUDE_LABEL = EXCLUDE_LAST + EXCLUDE_PHRASE                        # (kept for printing)
+OBJ_VOL = (0.05, 12.0)           # focus objects: bounding-box volume range [m^3] (cups, fruit, plates are too small)
+OBJ_MIN_MAXDIM = 0.35            # focus objects: longest box side at least this [m]
+OBJ_MAX_BOTTOM = 1.2             # focus objects: box bottom at most this high [m] (no chandeliers / ceiling lights)
 OBJ_MAX_H = 2.8                  # skip boxes taller than this (structural elements)
 
 
@@ -156,7 +160,8 @@ def parse_labels(L) -> List[dict]:
 
 
 def keep_object(o: dict) -> bool:
-    if any(k in o["label"].lower() for k in EXCLUDE_LABEL):
+    lab = o["label"].lower().replace("_", " ").strip()
+    if (lab.split() and lab.split()[-1] in EXCLUDE_LAST) or any(p in lab for p in EXCLUDE_PHRASE):
         return False
     ext = o["corners"].max(0) - o["corners"].min(0)
     return bool(ext[2] >= 0.05 and ext[2] <= OBJ_MAX_H and ext[0] > 0.03 and ext[1] > 0.03)
@@ -235,7 +240,9 @@ def prepare(root: str, room_idx: int, unit: float = UNIT, r_local: float = R_LOC
     for i in good:
         c = boxes[i].mean(0)
         vol = float(np.prod(boxes[i][1] - boxes[i][0]))
-        if room.contains(Point(c[0], c[1])) and OBJ_VOL[0] <= vol <= OBJ_VOL[1]:
+        big = float((boxes[i][1] - boxes[i][0]).max())
+        if (room.contains(Point(c[0], c[1])) and OBJ_VOL[0] <= vol <= OBJ_VOL[1] and big >= OBJ_MIN_MAXDIM
+                and boxes[i][0][2] <= OBJ_MAX_BOTTOM):
             elig.append(i)
     rng.shuffle(elig)
     focus_i, cands_z = None, None

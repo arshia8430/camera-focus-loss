@@ -21,7 +21,8 @@ def inspect(root):
     print(f"{len(L)} objects, {sum(kept.values())} kept as obstacles/focus candidates")
     print("excluded labels :", {k: v for k, v in cnt.items() if k not in kept})
     print("kept labels     :", dict(kept.most_common(40)))
-    print("EXCLUDE_LABEL substrings currently:", sg.EXCLUDE_LABEL)
+    print("excluded when the LAST word is one of:", sg.EXCLUDE_LAST, "| or contains:", sg.EXCLUDE_PHRASE)
+    print("(thin / tiny boxes are also dropped: height < 5 cm or a horizontal side < 3 cm; chandeliers etc. stay as obstacles but are never the focus)")
 
 
 def main():

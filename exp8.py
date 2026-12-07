@@ -45,7 +45,7 @@ from pytorch3d.utils import cameras_from_opencv_projection
 # ======================================================================================
 # Constants
 # ======================================================================================
-EXP8_VERSION = "v4_valid_tuned"
+EXP8_VERSION = "v5_valid_tuned"
 T_STEPS = 300                  # optimisation steps (Adam, cosine schedule) - same for tuning and testing
 METRIC_EVERY = 30              # metrics at steps 0, 30, ..., 300
 GIF_EVERY = 5                  # snapshot every 5 steps

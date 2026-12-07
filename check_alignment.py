@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from PIL import Image
 from config import IMG
-from synth_scene import make_scene, sample_gt, render_batch, _rasterizer, to_p3d
+from sc import make_scene, sample_gt, render_batch, _rasterizer, to_p3d
 from utils import cat_cams
 
 ap = argparse.ArgumentParser()

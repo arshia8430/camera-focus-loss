@@ -245,48 +245,51 @@ def _scene_spec(seed: int) -> Dict:
 
 
 def _assemble_synthetic_mesh(spec: Dict, textured: bool, device: torch.device):
-    """Returns (Meshes, aabbs (n,2,3) in world metres: [lo, hi] of every object)."""
+    """Return the mesh, object bounds in metres, and one instance ID per face."""
     pal = spec["pal"]
     tiles = [_make_tile(*pal[k], 256) for k in ("floor", "wall", "table", "accent1", "accent2")]
     atlas_np, rects = _pack_tiles(tiles, TEX_SIZE) if textured else (None, None)
     parts, aabbs = [], []
 
-    def add_part(V, Fc, UV, tid):
+    def add_part(V, Fc, UV, tid, instance):
         if textured:
             x0, y0, w, h = rects[tid]
             u, v = UV[:, 0].clamp(0.0, 1.0), UV[:, 1].clamp(0.0, 1.0)
             UV = torch.stack([(x0 + u * w) / float(TEX_SIZE), 1.0 - (y0 + (1.0 - v) * h) / float(TEX_SIZE)], -1)
-        parts.append((V, Fc, UV))
+        parts.append((V, Fc, UV, instance))
 
-    def box(center, size, tid, tile=0.5):
-        add_part(*_box_mesh(center, size, device, tile), tid)
+    def box(center, size, tid, tile=0.5, instance=None):
+        if instance is None:
+            instance = len(parts) + 1
+        add_part(*_box_mesh(center, size, device, tile), tid, instance)
         c, s = np.array(center, float), np.array(size, float)
         aabbs.append(np.stack([c - 0.5 * s, c + 0.5 * s]))
 
     def cyl(base, r, h, segs, tid):
-        add_part(*_cylinder_mesh(base, r, h, segs, device), tid)
+        add_part(*_cylinder_mesh(base, r, h, segs, device), tid, len(parts) + 1)
         c, s = np.array([base[0], base[1] + 0.5 * h, base[2]], float), np.array([2 * r, h, 2 * r], float)
         aabbs.append(np.stack([c - 0.5 * s, c + 0.5 * s]))
 
     rw, rd, rh, th = spec["room_w"], spec["room_d"], spec["room_h"], 0.12
-    box((0, -0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 0, 1.0)                    # floor
-    box((0, rh + 0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 1, 1.0)                # ceiling
-    box((0, 0.5 * rh, -0.5 * rd - 0.5 * th), (rw, rh, th), 1, 1.0)                    # walls
-    box((0, 0.5 * rh, +0.5 * rd + 0.5 * th), (rw, rh, th), 1, 1.0)
-    box((-0.5 * rw - 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0)
-    box((+0.5 * rw + 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0)
+    box((0, -0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 0, 1.0, instance=0)       # floor
+    box((0, rh + 0.5 * th, 0), (rw + 2 * th, th, rd + 2 * th), 1, 1.0, instance=0)   # ceiling
+    box((0, 0.5 * rh, -0.5 * rd - 0.5 * th), (rw, rh, th), 1, 1.0, instance=0)       # walls
+    box((0, 0.5 * rh, +0.5 * rd + 0.5 * th), (rw, rh, th), 1, 1.0, instance=0)
+    box((-0.5 * rw - 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0, instance=0)
+    box((+0.5 * rw + 0.5 * th, 0.5 * rh, 0), (th, rh, rd), 1, 1.0, instance=0)
     tx, tz, tw, td, ty = spec["table_x"], spec["table_z"], spec["table_w"], spec["table_d"], spec["table_top_y"]
     dx, dz = spec["divider_x"], spec["divider_z"]
-    box((dx, 0.5 * rh, dz), (0.14, rh, 1.35), 1, 1.0)                                 # partition
+    box((dx, 0.5 * rh, dz), (0.14, rh, 1.35), 1, 1.0, instance=0)                    # partition
     box((tx, 1.55, -0.5 * rd + 0.03), (1.50, 0.90, 0.06), 4)                          # wall frame, touching the wall
     side = 1.0 if tx > dx else -1.0
     box((dx + side * (0.07 + 0.025), 1.45, dz + 0.15), (0.05, 0.70, 0.70), 3)         # panel touching the partition
     slab = 0.06
-    box((tx, ty - 0.5 * slab, tz), (tw, slab, td), 2)                                 # table
+    table_instance = len(parts) + 1
+    box((tx, ty - 0.5 * slab, tz), (tw, slab, td), 2, instance=table_instance)
     lh, lx, lz = ty - slab, 0.5 * tw - 0.10, 0.5 * td - 0.10
     for sx in (-lx, lx):
         for sz in (-lz, lz):
-            box((tx + sx, 0.5 * lh, tz + sz), (0.07, lh, 0.07), 2)
+            box((tx + sx, 0.5 * lh, tz + sz), (0.07, lh, 0.07), 2, instance=table_instance)
     box((tx - 0.35, ty + 0.11, tz - 0.08), (0.26, 0.22, 0.24), 3)
     box((tx + 0.35, ty + 0.08, tz + 0.05), (0.34, 0.16, 0.22), 4)
     cyl((tx + 0.05, ty, tz - 0.14), 0.11, 0.28, 20, 3)
@@ -299,15 +302,16 @@ def _assemble_synthetic_mesh(spec: Dict, textured: bool, device: torch.device):
     for k, (x, z, s, h) in enumerate(spec["crates"]):                                 # floor clutter
         box((x, 0.5 * h, z), (s, h, s), 3 if k % 2 == 0 else 4)
 
-    Vs, Fs, UVs, off = [], [], [], 0
-    for V, Fc, UV in parts:
+    Vs, Fs, UVs, ids, off = [], [], [], [], 0
+    for V, Fc, UV, instance in parts:
         Vs.append(V); Fs.append(Fc + off); UVs.append(UV); off += V.shape[0]
+        ids.append(torch.full((len(Fc),), instance, device=device, dtype=torch.long))
     V_all, F_all = torch.cat(Vs), torch.cat(Fs)
     if not textured:
-        return Meshes([V_all], [F_all]), np.stack(aabbs)
+        return Meshes([V_all], [F_all]), np.stack(aabbs), torch.cat(ids)
     atlas = torch.from_numpy(atlas_np).to(device).float().div_(255.0)[None]
     return (Meshes([V_all], [F_all], textures=TexturesUV(maps=atlas, faces_uvs=[F_all], verts_uvs=[torch.cat(UVs)])),
-            np.stack(aabbs))
+            np.stack(aabbs), torch.cat(ids))
 
 
 def _build_free_candidates(Pn: torch.Tensor, Nn: torch.Tensor, k: float, rng: np.random.Generator) -> np.ndarray:
@@ -344,7 +348,7 @@ def make_scene(seed: int, textured: bool = True) -> Dict:
     """Build and normalise scene `seed` (bounding radius NORM_RAD).
     Keys: mesh, center, rad, pts, unit (scene units per metre), cands, focus, spec, aabbs, tree, floor_y."""
     spec = _scene_spec(seed)
-    mesh, aabbs_w = _assemble_synthetic_mesh(spec, textured=textured, device=dev)
+    mesh, aabbs_w, face_instances = _assemble_synthetic_mesh(spec, textured=textured, device=dev)
     torch.manual_seed(int(seed))
     P, Nn = sample_points_from_meshes(mesh, 200_000, return_normals=True)
     P, Nn = P[0], Nn[0]
@@ -366,7 +370,7 @@ def make_scene(seed: int, textured: bool = True) -> Dict:
     floor_y = float(torch.quantile(Pn[:, 1][Nn[:, 1] > 0.85], 0.02))
     return dict(mesh=mesh_norm, center=torch.zeros(3, device=dev), rad=float(NORM_RAD), pts=Pn[:2048].contiguous(),
                 unit=float(scale), cands=cands, focus=focus, spec=spec, aabbs=aabbs, floor_y=floor_y,
-                tree=cKDTree(Pn.cpu().numpy()))
+                tree=cKDTree(Pn.cpu().numpy()), face_instances=face_instances)
 
 
 # ======================================================================================
@@ -420,6 +424,23 @@ def render_batch(mesh: Meshes, cam: Dict[str, torch.Tensor], bs: int = CFG.get("
         out.append(_renderer(mesh.extend(n_cams(c)), cameras=to_p3d(c)))
     o = torch.cat(out, dim=0)
     return o[..., :3].permute(0, 3, 1, 2).clamp(0.0, 1.0), (o[..., 3] > 0.5).float()
+
+
+@torch.no_grad()
+def render_instances(sc, cam, bs=CFG["render_bs"]):
+    """Render stable instance IDs. Occluded objects are hidden by the nearest triangle."""
+    mesh = sc["mesh"]
+    geometry = Meshes([mesh.verts_packed()], [mesh.faces_packed()])
+    labels = sc["face_instances"]
+    bs = _safe_bs(geometry, bs, textured=False)
+    maps = []
+    for start in range(0, n_cams(cam), bs):
+        batch = idx_cams(cam, slice(start, start + bs))
+        fragments = _renderer.rasterizer(geometry.extend(n_cams(batch)), cameras=to_p3d(batch))
+        face = fragments.pix_to_face[..., 0]
+        local_face = face.clamp_min(0) % len(labels)
+        maps.append(torch.where(face >= 0, labels[local_face], 0))
+    return torch.cat(maps)
 
 
 @torch.no_grad()

@@ -69,6 +69,7 @@ SNAP_EVERY = 5                 # a GIF frame / metric evaluation every 5 steps
 UNIT_DEFAULT = 0.45            # scene units per PLY unit (= scene_geometry.UNIT): keeps zf / sigma / rho and the
                                # learning rates meaningful (they were tuned in this normalised scale)
 ZNEAR = 0.01                   # in scene units, as in sc.py
+RENDER_BS = 6                  # cameras per gsplat call (large splat scenes: the SH gather needs ~100 MB per camera; --render-bs)
 PP_SCALE = 0.1 * IMG           # principal-point parameter: 1.0 = 10 % of the image width
 DEFAULT_LOSSES = {"Hard(zf=1)": 0.05, "Soft(zf=1,s=4)": 0.05, "SoftGrid(zf=1,s=4,r=48)": 0.05,
                   "P-MSE": 0.05, "SE3-geo": 0.05}      # used only when no exp8 tuning table is found
@@ -177,10 +178,11 @@ def load_gaussians(path):
 # Rendering (gsplat). Cameras live in the normalised frame (t * unit); the splats stay in their own frame.
 # ======================================================================================
 @torch.no_grad()
-def render(G, cam, unit, res=IMG, depth=False, bs=48):
+def render(G, cam, unit, res=IMG, depth=False, bs=None):
     """RGB (B,3,res,res) in [0,1] (grey background) and, if `depth`, z-depth (B,res,res) in scene units (0 = no hit)."""
     from gsplat import rasterization
     s = res / IMG
+    bs = bs or RENDER_BS
     rgbs, deps = [], []
     for i in range(0, n_cams(cam), bs):
         c = idx_cams(cam, slice(i, i + bs))
@@ -516,6 +518,8 @@ def run(args):
                     r.update({f"u_{BAR_NAMES[p]}": u_arr[li, k, p] for p in range(P)})
                     r.update({f"v_{BAR_NAMES[p]}": vals[li, k, p] for p in range(P)})
                     rows.append(r)
+            del rgb, Dc, imgs
+            torch.cuda.empty_cache()
             print(f"[{name}] gif {b + 1}/{B}: {gif.name}", end="\r")
         pd.DataFrame(rows).to_csv(out / "exp9_metrics.csv", index=False)               # saved after every scene
         print(f"\n[{name}] done in {time.time() - t0:.0f}s")
@@ -575,10 +579,13 @@ def main():
     ap.add_argument("--gif-scale", type=float, default=1.0, dest="gif_scale")
     ap.add_argument("--metric-every", type=int, default=30, dest="metric_every",
                     help="DINO / NSO / DCRE are evaluated every N steps (multiple of 5; the last step is always evaluated)")
+    ap.add_argument("--render-bs", type=int, default=RENDER_BS, dest="render_bs",
+                    help="cameras per gsplat call; lower it (e.g. 2-4) if CUDA runs out of memory")
     ap.add_argument("--bars", choices=["grad", "update"], default="grad",
                     help="bar charts in the GIF: raw gradient dLoss/dparam (default) or the Adam step actually applied")
     args = ap.parse_args()
     assert args.metric_every % SNAP_EVERY == 0, f"--metric-every must be a multiple of {SNAP_EVERY}"
+    globals()["RENDER_BS"] = args.render_bs
     if args.out:
         set_results_dir(args.out)
     if args.stage in ("run", "all"):

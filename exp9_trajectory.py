@@ -18,6 +18,7 @@ import numpy as np
 import pandas as pd
 
 from instance_metrics import instance_overlap
+from trajectory_preview import save_preview
 
 DEFAULT_LOSSES = ("P-MSE", "SE3-geo", "Hard(zf=1)", "Soft(zf=1,s=4)", "SoftGrid(zf=1,s=4,r=48)")
 
@@ -72,10 +73,26 @@ def evaluate(scene, sc, initial, target, target_masks, args, pe):
         encoders["sim_pe"] = pe.embed
     if args.dino:
         encoders["sim_dino"] = partial(embed, which="dino")
+    preview = []
+    preview_losses = []
+    if args.preview:
+        focus_loss = next((name for prefix in ("Soft(", "Hard(", "SoftGrid(")
+                           for name in args.losses if name.startswith(prefix)), None)
+        preview_losses = list(dict.fromkeys(
+            name for name in ("P-MSE" if "P-MSE" in args.losses else args.losses[0], focus_loss)
+            if name is not None
+        ))
+
+    def display_pixels(rgb):
+        return rgb.permute(0, 2, 3, 1).mul(255).round().byte().cpu().numpy()
+
     target_features = {}
-    if encoders:
+    if encoders or args.preview:
         target_rgb, _ = render_batch(sc["mesh"], target)
         target_features = {name: fn(target_rgb) for name, fn in encoders.items()}
+        if args.preview:
+            preview.append(("Reference", display_pixels(target_rgb), target_masks,
+                            ["Target camera and instance IDs"] * len(target_rgb)))
     center = sc["pts"][:512].mean(0)
     threshold = TRANS_FRAC * (target["t"] - center).norm(dim=1)
     data = dict(cams=initial, gt=target, ctx={"pts": sc["pts"][:512]}, thr_t=threshold)
@@ -90,19 +107,35 @@ def evaluate(scene, sc, initial, target, target_masks, args, pe):
         valid &= cam_valid(safe, sc)
         ids = valid.nonzero(as_tuple=True)[0]
         scores = {}
+        show = args.preview and (method == "initial" or method in preview_losses)
+        if show:
+            images = [None] * len(valid)
+            labels = [None] * len(valid)
+            captions = [""] * len(valid)
         if len(ids):
             selected = idx_cams(safe, ids)
             masks = render_instances(sc, selected).cpu().numpy()
             similarities = {}
-            if encoders:
+            if encoders or show:
                 rgb, _ = render_batch(sc["mesh"], selected)
                 similarities = {
                     name: (fn(rgb) * target_features[name][ids]).sum(1).clamp(-1, 1).cpu().numpy()
                     for name, fn in encoders.items()
                 }
+                if show:
+                    pixels = display_pixels(rgb)
             for i, frame in enumerate(ids.tolist()):
                 scores[frame] = instance_overlap(masks[i], target_masks[frame])
                 scores[frame].update({name: sim[i] for name, sim in similarities.items()})
+                if show:
+                    images[frame], labels[frame] = pixels[i], masks[i]
+                    overlap = scores[frame]["instance_miou"]
+                    captions[frame] = f"Instance mIoU {overlap:.3f}" if np.isfinite(overlap) else "Instance mIoU unavailable"
+                    if "sim_pe" in scores[frame]:
+                        captions[frame] += f"\nPE cosine {scores[frame]['sim_pe']:.3f}"
+        if show:
+            title = "Starting camera" if method == "initial" else method
+            preview.append((title, images, labels, captions))
 
         success = (err["rot_deg"] < ROT_T) & (err["trans"] < threshold) & (err["logf"] < LOGF_T)
         return pd.DataFrame({
@@ -124,6 +157,8 @@ def evaluate(scene, sc, initial, target, target_masks, args, pe):
         snaps = []
         optimize(LOSSES[name][0], data, args.lr, steps=args.steps, snaps=snaps, snap_every=args.steps)
         scores.append(evaluate_frames(snaps[-1], name, args.steps))
+    if preview:
+        save_preview(args.out / "previews", scene, preview, args.steps)
     return scores
 
 
@@ -137,6 +172,7 @@ def main():
     parser.add_argument("--losses", nargs="+", default=DEFAULT_LOSSES)
     parser.add_argument("--skip-pe", action="store_true", help="Run without loading the optional PE checkpoint")
     parser.add_argument("--dino", action="store_true", help="Also score frames with DINOv2")
+    parser.add_argument("--preview", action="store_true", help="Save a comparison GIF and PNG per scene")
     args = parser.parse_args()
     if args.frames < 3 or args.steps < 1 or not np.isfinite(args.lr) or args.lr <= 0:
         parser.error("Use at least three frames, a positive step count, and a finite positive learning rate")
@@ -182,7 +218,8 @@ def main():
     summary["frames_with_instance_score"] = data.groupby(["scene", "loss"], sort=False).instance_miou.count()
     summary.to_csv(args.out / "summary_by_scene.csv")
     metadata = dict(frames=args.frames, steps=args.steps, lr=args.lr, losses=args.losses, accepted=accepted,
-                    rejected=rejected, pe_checkpoint=None if args.skip_pe else PE_CHECKPOINT, dino=args.dino)
+                    rejected=rejected, pe_checkpoint=None if args.skip_pe else PE_CHECKPOINT, dino=args.dino,
+                    preview=args.preview)
     (args.out / "meta.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 

@@ -1,0 +1,102 @@
+# Default Comprehensive Camera Similarity Evaluation Configuration
+seed: 0
+image_size: 224
+output_dir: results/eval_benchmark
+cache_enabled: true
+
+# Selective dataset execution: uncomment hssd or intergs (once added) to include them.
+datasets:
+  - synth
+  # - hssd
+  # - intergs
+
+dataset_options:
+  synth:
+    scenes: [10, 11, 12, 13, 14]
+    n_pairs_per_scene: 24
+    perturbation_scales: [0.15, 0.35, 0.65, 1.0]
+  hssd:
+    scenes: [10, 11, 12]
+    n_pairs_per_scene: 16
+    perturbation_scales: [0.15, 0.35, 0.65, 1.0]
+  intergs:
+    scenes: [0, 1, 2]
+    n_pairs_per_scene: 16
+    root: null   # Set to InteriorGS dataset path once integrated
+    mode: auto
+
+# Selective metric execution across all 4 categories
+metrics:
+  geometric:
+    - Hard
+    - Soft
+    - SoftGrid
+    - SE3-geo
+    - Dir-only
+    - Ray-Plucker
+    - DenseRay
+    - Reprojection Error
+  image:
+    - MSE
+    - PSNR
+    - SSIM
+    - MS-SSIM
+  perceptual:
+    - LPIPS
+    - DINOv2
+    - DINOv3
+    - CLIP
+    - SigLIP 2
+    - Perception Encoder
+  region:
+    - IoU
+    - Dice
+    - Boundary F-score
+  boundary_tolerance_px: 2.0
+  checkpoints:
+    lpips_net: vgg
+    dinov2: facebook/dinov2-base
+    dinov3: facebook/dinov3-vitb16-pretrain-lvd1689m
+    clip: openai/clip-vit-base-patch32
+    siglip2: google/siglip2-base-patch16-224
+    perception_encoder: PE-Core-B16-224
+
+evaluation:
+  max_samples: null   # null = evaluate all sampled pairs across selected scenes
+  correlations: true
+  top_k: 10
+  outlier_z_thresh: 2.5
+  sensitivity:
+    enabled: true
+    n_anchors_per_scene: 2
+    trans_steps_m: [0.05, 0.15, 0.35, 0.70, 1.20]
+    rot_steps_deg: [2.0, 5.0, 12.0, 25.0, 45.0]
+    focal_ratios: [0.60, 0.80, 0.90, 1.10, 1.25, 1.50]
+  separability:
+    enabled: true
+    positive_miou_min: 0.35
+    negative_miou_max: 0.10
+    positive_rot_deg_max: 12.0
+    positive_trans_m_max: 0.45
+    negative_rot_deg_min: 35.0
+    negative_trans_m_min: 1.20
+
+optimization:
+  enabled: true
+  metrics:
+    - Hard
+    - Soft
+    - SoftGrid
+    - P-MSE
+    - SE3-geo
+  max_samples: 8
+  steps: 300
+  lr: 0.05
+  snap_every: 50
+  allow_differentiable_image: false
+
+visualization:
+  enabled: true
+  num_samples: 5
+  include_trajectory_gif: true
+  dpi: 150

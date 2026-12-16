@@ -1,0 +1,161 @@
+"""Image-based pixel and structural similarity metrics (MSE, PSNR, SSIM, MS-SSIM)."""
+from __future__ import annotations
+
+import math
+from typing import Any, Tuple
+
+import numpy as np
+from scipy.ndimage import gaussian_filter
+
+from eval_framework.metrics.base import BaseMetric, MetricContext, MetricResult, MetricSpec
+from eval_framework.registry import register_metric
+
+_MS_SSIM_WEIGHTS = (0.0448, 0.2856, 0.3001, 0.2363, 0.1333)
+
+
+def _to_float_images(arr: np.ndarray) -> np.ndarray:
+    x = np.asarray(arr)
+    if x.ndim == 4 and x.shape[1] in (1, 3) and x.shape[-1] not in (1, 3):
+        x = np.transpose(x, (0, 2, 3, 1))
+    if np.issubdtype(x.dtype, np.integer) or x.max() > 1.0:
+        x = x.astype(np.float64) / 255.0
+    else:
+        x = x.astype(np.float64)
+    return np.clip(x, 0.0, 1.0)
+
+
+def _ssim_pair_terms(x: np.ndarray, y: np.ndarray, sigma: float = 1.5) -> Tuple[float, float]:
+    """Compute mean SSIM and mean contrast-structure term (CS) for one (H, W, C) pair."""
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    truncate = 3.5
+    ssim_vals, cs_vals = [], []
+    for ch in range(x.shape[-1]):
+        xc, yc = x[..., ch], y[..., ch]
+        mu_x = gaussian_filter(xc, sigma=sigma, mode="reflect", truncate=truncate)
+        mu_y = gaussian_filter(yc, sigma=sigma, mode="reflect", truncate=truncate)
+        mu_x2, mu_y2, mu_xy = mu_x * mu_x, mu_y * mu_y, mu_x * mu_y
+        sig_x2 = np.maximum(gaussian_filter(xc * xc, sigma=sigma, mode="reflect", truncate=truncate) - mu_x2, 0.0)
+        sig_y2 = np.maximum(gaussian_filter(yc * yc, sigma=sigma, mode="reflect", truncate=truncate) - mu_y2, 0.0)
+        sig_xy = gaussian_filter(xc * yc, sigma=sigma, mode="reflect", truncate=truncate) - mu_xy
+        num_cs = 2.0 * sig_xy + c2
+        den_cs = sig_x2 + sig_y2 + c2
+        cs = num_cs / den_cs
+        ssim_map = ((2.0 * mu_xy + c1) * num_cs) / ((mu_x2 + mu_y2 + c1) * den_cs)
+        ssim_vals.append(float(np.mean(ssim_map)))
+        cs_vals.append(float(np.mean(cs)))
+    return float(np.mean(ssim_vals)), float(np.mean(cs_vals))
+
+
+def _downsample_2x(img: np.ndarray) -> np.ndarray:
+    h, w, _ = img.shape
+    h2, w2 = (h // 2) * 2, (w // 2) * 2
+    cropped = img[:h2, :w2]
+    return 0.25 * (cropped[0::2, 0::2] + cropped[1::2, 0::2] + cropped[0::2, 1::2] + cropped[1::2, 1::2])
+
+
+def compute_mse(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
+    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    return np.mean((a - b) ** 2, axis=(1, 2, 3))
+
+
+def compute_psnr(cand_rgb: np.ndarray, tgt_rgb: np.ndarray, max_db: float = 100.0) -> np.ndarray:
+    mse = compute_mse(cand_rgb, tgt_rgb)
+    with np.errstate(divide="ignore"):
+        psnr = np.where(mse <= 1e-12, max_db, 10.0 * np.log10(1.0 / np.maximum(mse, 1e-12)))
+    return np.clip(psnr, 0.0, max_db)
+
+
+def compute_ssim(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
+    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    return np.asarray([_ssim_pair_terms(a[i], b[i])[0] for i in range(len(a))], dtype=np.float64)
+
+
+def compute_msssim(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
+    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    out = np.empty(len(a), dtype=np.float64)
+    for i in range(len(a)):
+        xi, yi = a[i], b[i]
+        weights = list(_MS_SSIM_WEIGHTS)
+        # Adapt scale count if image is smaller than 176 px.
+        max_scales = min(len(weights), max(1, int(math.log2(min(xi.shape[:2]) / 11)) + 1))
+        if max_scales < len(weights):
+            w_sub = np.asarray(weights[:max_scales], dtype=np.float64)
+            weights = (w_sub / w_sub.sum()).tolist()
+        prod = 1.0
+        for s_idx, w in enumerate(weights):
+            ssim_val, cs_val = _ssim_pair_terms(xi, yi)
+            if s_idx == len(weights) - 1:
+                prod *= max(ssim_val, 0.0) ** w
+            else:
+                prod *= max(cs_val, 0.0) ** w
+                xi = _downsample_2x(xi)
+                yi = _downsample_2x(yi)
+        out[i] = prod
+    return out
+
+
+class _ImageMetricBase(BaseMetric):
+    _fn = staticmethod(compute_mse)
+
+    def evaluate(self, ctx: MetricContext) -> MetricResult:
+        if ctx.target_rgb is None or ctx.candidate_rgb is None:
+            return MetricResult(None, status="unavailable", reason="RGB images are required")
+        vals = self._fn(ctx.candidate_rgb, ctx.target_rgb)
+        return MetricResult(np.asarray(vals, dtype=np.float64), status="ok", reason="ok")
+
+
+@register_metric("MSE", aliases=["ImageMSE", "Photo-MSE"])
+class MSEMetric(_ImageMetricBase):
+    spec = MetricSpec(
+        name="MSE",
+        category="image",
+        higher_is_better=False,
+        required_inputs=("rgb",),
+        supports_optimization=False,
+        assumptions="Pixel-aligned RGB mean squared error in [0, 1].",
+        limitations="Sensitive to tiny pixel misalignments, lighting, and high-frequency textures.",
+    )
+    _fn = staticmethod(compute_mse)
+
+
+@register_metric("PSNR")
+class PSNRMetric(_ImageMetricBase):
+    spec = MetricSpec(
+        name="PSNR",
+        category="image",
+        higher_is_better=True,
+        required_inputs=("rgb",),
+        supports_optimization=False,
+        assumptions="Logarithmic ratio of peak signal (1.0) to RGB MSE, capped at 100 dB for identical views.",
+        limitations="Inherits MSE's sensitivity to tiny camera shifts; identical views clamp at 100 dB.",
+    )
+    _fn = staticmethod(compute_psnr)
+
+
+@register_metric("SSIM")
+class SSIMMetric(_ImageMetricBase):
+    spec = MetricSpec(
+        name="SSIM",
+        category="image",
+        higher_is_better=True,
+        required_inputs=("rgb",),
+        supports_optimization=False,
+        assumptions="Gaussian-windowed (sigma=1.5) luminance, contrast, and structural similarity.",
+        limitations="Assumes pixel-level spatial alignment; degrades rapidly under small geometric shifts.",
+    )
+    _fn = staticmethod(compute_ssim)
+
+
+@register_metric("MS-SSIM", aliases=["MSSSIM", "MS_SSIM"])
+class MSSSIMMetric(_ImageMetricBase):
+    spec = MetricSpec(
+        name="MS-SSIM",
+        category="image",
+        higher_is_better=True,
+        required_inputs=("rgb",),
+        supports_optimization=False,
+        assumptions="5-scale structural similarity over dyadically downsampled RGB images.",
+        limitations="More tolerant of fine texture shifts than SSIM, but still assumes pixel alignment.",
+    )
+    _fn = staticmethod(compute_msssim)

@@ -1,0 +1,47 @@
+# Fast Kaggle GPU verification config (small sample count & steps)
+seed: 0
+image_size: 224
+output_dir: results/eval_smoke
+cache_enabled: true
+
+datasets:
+  - synth
+
+dataset_options:
+  synth:
+    scenes: [10, 11]
+    n_pairs_per_scene: 8
+    perturbation_scales: [0.2, 0.6, 1.0]
+
+metrics:
+  geometric: [Hard, Soft, SoftGrid, SE3-geo, Dir-only]
+  image: [MSE, PSNR, SSIM, MS-SSIM]
+  perceptual: [LPIPS, DINOv2, CLIP]
+  region: [IoU, Dice, Boundary F-score]
+
+evaluation:
+  max_samples: 12
+  correlations: true
+  top_k: 5
+  sensitivity:
+    enabled: true
+    n_anchors_per_scene: 1
+    trans_steps_m: [0.10, 0.50, 1.00]
+    rot_steps_deg: [5.0, 20.0, 45.0]
+    focal_ratios: [0.75, 1.25]
+  separability:
+    enabled: true
+
+optimization:
+  enabled: true
+  metrics: [Hard, Soft, SoftGrid, P-MSE]
+  max_samples: 4
+  steps: 50
+  lr: 0.05
+  snap_every: 25
+
+visualization:
+  enabled: true
+  num_samples: 3
+  include_trajectory_gif: true
+  dpi: 130

@@ -1,0 +1,51 @@
+# Multi-dataset comparison config (Synth + HSSD + InteriorGS placeholder)
+seed: 0
+image_size: 224
+output_dir: results/eval_multi_dataset
+cache_enabled: true
+
+datasets:
+  - synth
+  - hssd
+  - intergs
+
+dataset_options:
+  synth:
+    scenes: [10, 11, 12]
+    n_pairs_per_scene: 20
+  hssd:
+    scenes: [10, 11, 12]
+    n_pairs_per_scene: 16
+  intergs:
+    scenes: [0, 1, 2]
+    n_pairs_per_scene: 16
+    root: null
+
+metrics:
+  geometric: [Hard, Soft, SoftGrid, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
+  image: [MSE, PSNR, SSIM, MS-SSIM]
+  perceptual: [LPIPS, DINOv2, DINOv3, CLIP, SigLIP 2, Perception Encoder]
+  region: [IoU, Dice, Boundary F-score]
+
+evaluation:
+  max_samples: null
+  correlations: true
+  sensitivity:
+    enabled: true
+    n_anchors_per_scene: 2
+  separability:
+    enabled: true
+
+optimization:
+  enabled: true
+  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo]
+  max_samples: 6
+  steps: 300
+  lr: 0.05
+  snap_every: 50
+
+visualization:
+  enabled: true
+  num_samples: 5
+  include_trajectory_gif: true
+  dpi: 150

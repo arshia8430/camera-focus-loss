@@ -1,0 +1,32 @@
+# Project guidance
+
+## Goal
+
+Evaluate whether four-point camera losses (Hard, Soft, and SoftGrid) recover a target camera effectively. Compare camera pose and convergence, rendered-view similarity, and 2D instance-mask overlap. Treat camera recovery as the primary goal and view similarity as complementary evidence.
+
+Start with [the method](documents/METHOD.md) and [the experiment guide](documents/EXPERIMENTS.md). Cameras use a camera-to-world rotation `R` and a world-space camera center `t`. The current recovery experiments fit one focal length and use a fixed principal point. Keep these conventions consistent across losses, renderers, and dataset adapters.
+
+## Metrics and interpretation
+
+- Report rotation error in degrees, translation error with units, and absolute log-focal error. Pose success requires all three errors to be below their configured thresholds. Specify whether convergence means the first successful step or the first step after which success persists through the end.
+- `instance_metrics.py` compares masks using instance mIoU, Dice, and micro-IoU. Positive IDs must identify the same object in both views. The value `0` is background, and `-1` is void. Pixels marked void in either view are excluded from both.
+- PE and DINO cosine similarities measure agreement between RGB embeddings. Use pose errors for camera-parameter accuracy and mask metrics for pixel overlap.
+- Compare methods on the same scenes, frames, initial cameras, and checkpoints. Report the dataset and split, scene and sample counts, optimization steps, learning rates, thresholds, loss settings, and metric directions. For comparative claims, tune on scenes separate from evaluation. Use smoke tests to verify that the pipeline runs.
+
+## Experiments
+
+- `scripts/run_all.sh` runs sanity checks and Experiments 1–5 on HSSD. `exp6.py` writes Experiment 7 and reads the earlier caches. Experiment 8 builds its own procedural rooms and has separate tuning and evaluation stages.
+- `exp9_trajectory.py` evaluates generated paths in procedural rooms from `synth_scene.py`. Scene numbers are deterministic seeds. Optimization fits each frame independently and scores the starting and final cameras. Use `--preview` to save a GIF and midpoint PNG with RGB views and instance masks. The Kaggle workflow is in `camera_focus_kaggle.ipynb`.
+- `run_benchmark.py` and `camera_eval_kaggle.ipynb` run the configurable evaluation framework in `eval_framework/` and `experiments/`. The InteriorGS adapter supports pre-rendered pairs when a dataset root is configured. Live InteriorGS rendering requires a custom renderer.
+- Use a fresh output directory for new runs and record the resolved configuration alongside the results. Bump `LOSS_VERSION` in `config.py` when changing a shared loss formula. Keep generated outputs, caches, and Kaggle bundles out of source commits unless the user explicitly requests them.
+
+## Verification
+
+- Run the repository tests with `python3 -m pytest -q tests`. The mask metrics and framework tests can run on CPU. When collecting the Kaggle source copy too, use `python3 -m pytest -q --import-mode=importlib` to handle the duplicate test filename.
+- Rendering and camera optimization require CUDA with compatible PyTorch and PyTorch3D builds. For changes to the optimization workflow, verify the corresponding entry point with optimization enabled. Report whether verification used a GPU run, a CPU test, or saved output.
+
+## Git workflow
+
+- Never execute `git add`, `git commit`, or push changes. The user handles staging and commits.
+- Group commits by logical change. Keep the implementation, tests, and configuration needed for one change together. Keep each commit reviewable on its own and order dependent commits after their prerequisites.
+- After each completed change, provide a `git add -- <paths>` command scoped to the relevant files and a `git commit -m "..."` command with a concise, descriptive message.

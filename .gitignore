@@ -8,3 +8,6 @@ results/exp5/gifs.zip
 # everything under results/ is ignored except the final paper artefacts
 exp5
 *.zip
+
+documents/DMLPresentation10_Dehghanian.pptx
+documents/Focus_Geometry_Loss_Rewritten_FA.docx

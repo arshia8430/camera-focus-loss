@@ -1,0 +1,32 @@
+{
+  "frames": 16,
+  "steps": 300,
+  "lr": 0.05,
+  "losses": [
+    "P-MSE",
+    "SE3-geo",
+    "Hard(zf=1)",
+    "Soft(zf=1,s=4)",
+    "SoftGrid(zf=1,s=4,r=48)"
+  ],
+  "accepted": [
+    {
+      "scene": 10,
+      "endpoint_instance_miou": 0.20188315216140923,
+      "half_width_m": 0.65
+    },
+    {
+      "scene": 11,
+      "endpoint_instance_miou": 0.08097430038588924,
+      "half_width_m": 0.65
+    },
+    {
+      "scene": 12,
+      "endpoint_instance_miou": 0.4336738899834638,
+      "half_width_m": 0.25
+    }
+  ],
+  "rejected": [],
+  "pe_checkpoint": "PE-Core-B16-224",
+  "dino": false
+}

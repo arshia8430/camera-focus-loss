@@ -1,0 +1,29 @@
+{
+  "frames": 5,
+  "steps": 10,
+  "lr": 0.05,
+  "losses": [
+    "P-MSE",
+    "Hard(zf=1)"
+  ],
+  "accepted": [
+    {
+      "scene": 10,
+      "endpoint_instance_miou": 0.20188315216140923,
+      "half_width_m": 0.65
+    },
+    {
+      "scene": 11,
+      "endpoint_instance_miou": 0.08097430038588924,
+      "half_width_m": 0.65
+    },
+    {
+      "scene": 12,
+      "endpoint_instance_miou": 0.4336738899834638,
+      "half_width_m": 0.25
+    }
+  ],
+  "rejected": [],
+  "pe_checkpoint": null,
+  "dino": false
+}

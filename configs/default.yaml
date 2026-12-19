@@ -52,6 +52,7 @@ metrics:
     - DINOv3
     - CLIP
     - SigLIP 2
+    - Clipstral
     - Perception Encoder
   region:
     - IoU
@@ -65,6 +66,9 @@ metrics:
     dinov3: facebook/dinov3-vitb16-pretrain-lvd1689m
     clip: openai/clip-vit-base-patch32
     siglip2: google/siglip2-base-patch16-224
+    clipstral: mistralai/Mistral-Multimodal-Embed-1B
+    clipstral_revision: bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff
+    clipstral_image_size: 224
     perception_encoder: PE-Core-B16-224
 
 evaluation:

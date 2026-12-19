@@ -1,4 +1,4 @@
-"""Perceptual and deep-feature metrics (LPIPS, DINOv2, DINOv3, CLIP, SigLIP 2, Perception Encoder)."""
+"""Perceptual metrics (LPIPS, DINO, CLIP, SigLIP 2, Clipstral, Perception Encoder)."""
 from __future__ import annotations
 
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -95,6 +95,7 @@ class _CosineEmbeddingMetric(BaseMetric):
     def __init__(self, checkpoint: Optional[str] = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.checkpoint = checkpoint or self.default_checkpoint
+        self.cache_checkpoint = self.checkpoint
         self._embedder = None
         self._load_error = None
 
@@ -116,10 +117,10 @@ class _CosineEmbeddingMetric(BaseMetric):
 
         try:
             tgt_emb = _cached_embeddings(
-                ctx.target_rgb, ctx.cache, ctx.dataset_name, ctx.scene_id, self.spec.name, self.checkpoint, self._embedder
+                ctx.target_rgb, ctx.cache, ctx.dataset_name, ctx.scene_id, self.spec.name, self.cache_checkpoint, self._embedder
             )
             cand_emb = _cached_embeddings(
-                ctx.candidate_rgb, ctx.cache, ctx.dataset_name, ctx.scene_id, self.spec.name, self.checkpoint, self._embedder
+                ctx.candidate_rgb, ctx.cache, ctx.dataset_name, ctx.scene_id, self.spec.name, self.cache_checkpoint, self._embedder
             )
         except Exception as exc:
             return MetricResult(None, status="unavailable", reason=f"{self.spec.name} inference failed: {type(exc).__name__}: {exc}")
@@ -253,6 +254,57 @@ class SigLIP2Metric(_CosineEmbeddingMetric):
 
     def _load_embedder(self):
         return _transformer_embedder(self.checkpoint, "projected"), "ok"
+
+
+@register_metric("Clipstral", aliases=["Mistral Multimodal Embed"])
+class ClipstralMetric(_CosineEmbeddingMetric):
+    spec = MetricSpec(
+        name="Clipstral",
+        category="perceptual",
+        higher_is_better=True,
+        required_inputs=("rgb",),
+        supports_optimization=False,
+        assumptions="Cosine similarity of Mistral's normalized global image embeddings.",
+        limitations="Contrastive retrieval training can favor semantic agreement over precise viewpoint alignment.",
+    )
+    default_checkpoint = "mistralai/Mistral-Multimodal-Embed-1B"
+    default_revision = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+
+    def __init__(self, checkpoint=None, revision=default_revision, image_size=224, **kwargs):
+        super().__init__(checkpoint=checkpoint, **kwargs)
+        self.revision = revision
+        self.image_size = image_size
+
+    def _load_embedder(self):
+        torch, device = _require_torch()
+        from PIL import Image
+        from transformers import AutoImageProcessor, AutoModel
+
+        # T4 does not provide native BF16 support. FP32 uses the same precision
+        # as the documented CPU path, avoiding unsupported BF16 kernels.
+        native_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
+        dtype = torch.bfloat16 if native_bf16 and torch.cuda.is_bf16_supported() else torch.float32
+        self.cache_checkpoint = f"{self.checkpoint}@{self.revision}:{self.image_size}:keep_ratio:{dtype}"
+        key = f"clipstral::{self.cache_checkpoint}::{device}"
+        if key not in _MODEL_CACHE:
+            options = {"revision": self.revision, "trust_remote_code": True}
+            processor = AutoImageProcessor.from_pretrained(self.checkpoint, size=self.image_size, **options)
+            model = AutoModel.from_pretrained(self.checkpoint, dtype=dtype, **options).eval().to(device)
+            _MODEL_CACHE[key] = processor, model
+        processor, model = _MODEL_CACHE[key]
+
+        @torch.inference_mode()
+        def encode(rgb):
+            batches = []
+            for start in range(0, len(rgb), 4):
+                images = [Image.fromarray(img) for img in rgb[start:start + 4]]
+                pixels = processor(images)["pixel_values"]
+                pixels = [image.to(device=device, dtype=dtype) for image in pixels]
+                features = model.get_image_features(pixels)
+                batches.append(features.float().cpu().numpy())
+            return np.concatenate(batches, axis=0)
+
+        return encode, "ok"
 
 
 @register_metric("Perception Encoder", aliases=["PerceptionEncoder", "PE", "PE-Core"])

@@ -9,6 +9,7 @@ from eval_framework.metrics.geometric import GeometricLossMetric, resolve_loss_k
 from eval_framework.metrics.image import MSEMetric, MSSSIMMetric, PSNRMetric, SSIMMetric
 from eval_framework.metrics.perceptual import (
     CLIPMetric,
+    ClipstralMetric,
     DINOv2Metric,
     DINOv3Metric,
     LPIPSMetric,
@@ -53,7 +54,11 @@ def build_selected_metrics(cfg: EvalConfig) -> List[BaseMetric]:
     for name in cfg.metrics.perceptual:
         canonical = METRIC_REGISTRY.resolve_name(name)
         cls = METRIC_REGISTRY.get(canonical)
-        add_metric(cls(checkpoint=ckpt_map.get(canonical)), "perceptual")
+        if canonical == "Clipstral":
+            add_metric(cls(checkpoint=ckpts.clipstral, revision=ckpts.clipstral_revision,
+                           image_size=ckpts.clipstral_image_size), "perceptual")
+        else:
+            add_metric(cls(checkpoint=ckpt_map.get(canonical)), "perceptual")
 
     for name in cfg.metrics.region:
         canonical = METRIC_REGISTRY.resolve_name(name)
@@ -78,6 +83,7 @@ __all__ = [
     "DINOv2Metric",
     "DINOv3Metric",
     "CLIPMetric",
+    "ClipstralMetric",
     "SigLIP2Metric",
     "PerceptionEncoderMetric",
     "IoUMetric",

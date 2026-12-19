@@ -161,6 +161,74 @@ def test_registry_aliases_and_selection():
     assert METRIC_REGISTRY.resolve_name("SigLIP2") == "SigLIP 2"
     assert METRIC_REGISTRY.resolve_name("PE") == "Perception Encoder"
     assert METRIC_REGISTRY.resolve_name("Reproj-px") == "Reprojection Error"
+    assert METRIC_REGISTRY.resolve_name("Mistral Multimodal Embed") == "Clipstral"
+    assert "Clipstral" in names
+
+
+def test_clipstral_image_features_and_cache(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from eval_framework.metrics import perceptual
+
+    calls = []
+
+    class Processor:
+        def __call__(self, images):
+            assert all(isinstance(image, Image.Image) for image in images)
+            return {"pixel_values": [torch.tensor(np.array(image)) for image in images]}
+
+    class Model:
+        def eval(self):
+            return self
+
+        def to(self, device):
+            assert device.type == "cpu"
+            return self
+
+        def get_image_features(self, pixels):
+            assert isinstance(pixels, list)
+            assert all(p.dtype == torch.float32 for p in pixels)
+            calls.append(len(pixels))
+            embeddings = torch.zeros(len(pixels), 1024)
+            for i, pixel in enumerate(pixels):
+                embeddings[i, int(pixel[0, 0].argmax())] = 1.0
+            return embeddings
+
+    def load_processor(checkpoint, **kwargs):
+        assert checkpoint == "mistralai/Mistral-Multimodal-Embed-1B"
+        assert kwargs == {"size": 224, "revision": "test-revision", "trust_remote_code": True}
+        return Processor()
+
+    def load_model(checkpoint, **kwargs):
+        assert kwargs == {"dtype": torch.float32, "revision": "test-revision", "trust_remote_code": True}
+        return Model()
+
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(
+        AutoImageProcessor=SimpleNamespace(from_pretrained=load_processor),
+        AutoModel=SimpleNamespace(from_pretrained=load_model),
+    ))
+    monkeypatch.setattr(perceptual, "_MODEL_CACHE", {})
+    monkeypatch.setattr(perceptual, "_require_torch", lambda: (torch, torch.device("cpu")))
+    cfg = EvalConfig()
+    cfg.metrics.geometric = cfg.metrics.image = cfg.metrics.region = []
+    cfg.metrics.perceptual = ["Clipstral"]
+    cfg.metrics.checkpoints.clipstral_revision = "test-revision"
+    metric, = build_selected_metrics(cfg)
+
+    rgb = np.zeros((5, 28, 28, 3), dtype=np.uint8)
+    rgb[..., 0] = 255
+    changed = rgb.copy()
+    changed[1, ..., 0] = 0
+    changed[1, ..., 1] = 255
+    cache = CacheManager(tmp_path)
+    context = MetricContext("synth", 1, target_rgb=rgb, candidate_rgb=changed, cache=cache)
+    result = metric.evaluate(context)
+    assert result.status == "ok"
+    assert result.values.tolist() == pytest.approx([1, 0, 1, 1, 1])
+    assert calls == [4, 1, 4, 1]
+    assert metric.evaluate(context).values.tolist() == pytest.approx(result.values)
+    assert calls == [4, 1, 4, 1]
+    assert cache.stats["hits"] == 2
 
 
 def test_image_metrics_identities_and_monotonicity():

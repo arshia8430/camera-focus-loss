@@ -32,6 +32,9 @@ class CheckpointsConfig:
     dinov3: str = "facebook/dinov3-vitb16-pretrain-lvd1689m"
     clip: str = "openai/clip-vit-base-patch32"
     siglip2: str = "google/siglip2-base-patch16-224"
+    clipstral: str = "mistralai/Mistral-Multimodal-Embed-1B"
+    clipstral_revision: str = "bfdaf7bd6fd65a1c3c5cbb3cecf884ce153751ff"
+    clipstral_image_size: int = 224
     perception_encoder: str = "PE-Core-B16-224"
 
 
@@ -54,7 +57,7 @@ class MetricsSelection:
     )
     image: List[str] = field(default_factory=lambda: ["MSE", "PSNR", "SSIM", "MS-SSIM"])
     perceptual: List[str] = field(
-        default_factory=lambda: ["LPIPS", "DINOv2", "DINOv3", "CLIP", "SigLIP 2", "Perception Encoder"]
+        default_factory=lambda: ["LPIPS", "DINOv2", "DINOv3", "CLIP", "SigLIP 2", "Clipstral", "Perception Encoder"]
     )
     region: List[str] = field(default_factory=lambda: ["IoU", "Dice", "Micro-IoU", "Boundary F-score"])
     boundary_tolerance_px: float = 2.0
@@ -206,6 +209,9 @@ class EvalConfig:
             raise ValueError("Sensitivity translation and rotation magnitudes must be finite and nonnegative")
         if not math.isfinite(self.metrics.boundary_tolerance_px) or self.metrics.boundary_tolerance_px < 0:
             raise ValueError("Boundary tolerance must be finite and nonnegative")
+        clipstral_size = self.metrics.checkpoints.clipstral_image_size
+        if not isinstance(clipstral_size, int) or clipstral_size < 28 or clipstral_size % 28:
+            raise ValueError("Clipstral image size must be a positive multiple of 28 pixels")
         sep = ev.separability
         if not 0 <= sep.negative_miou_max < sep.positive_miou_min <= 1:
             raise ValueError("Separability requires 0 <= negative_miou_max < positive_miou_min <= 1")

@@ -30,7 +30,7 @@ dataset_options:
 metrics:
   geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
   image: [MSE, PSNR, SSIM, MS-SSIM]
-  perceptual: [LPIPS, DINOv2, DINOv3, CLIP, SigLIP 2, Perception Encoder]
+  perceptual: [LPIPS, DINOv2, DINOv3, CLIP, SigLIP 2, Clipstral, Perception Encoder]
   region: [IoU, Dice, Micro-IoU, Boundary F-score]
 
 evaluation:

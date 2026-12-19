@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, Optional
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -48,15 +51,25 @@ class CacheManager:
         if not path.is_file():
             self.stats["misses"] += 1
             return None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                arrays = {k: data[k] for k in data.files}
+        except (OSError, ValueError, BadZipFile):
+            self.stats["misses"] += 1
+            return None
         self.stats["hits"] += 1
-        with np.load(path, allow_pickle=False) as data:
-            return {k: data[k] for k in data.files}
+        return arrays
 
     def save_npz(self, namespace: str, key: str, arrays: Dict[str, np.ndarray]) -> None:
         if not self.enabled:
             return
         path = self._path(namespace, key)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp.npz")
-        np.savez_compressed(tmp, **arrays)
-        tmp.replace(path)
+        with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as stream:
+            tmp = Path(stream.name)
+            try:
+                np.savez_compressed(stream, **arrays)
+                stream.close()
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)

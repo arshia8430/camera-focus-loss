@@ -6,15 +6,22 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from eval_framework.datasets.base import BaseDatasetAdapter, DatasetCapabilities, SceneHandle
+from eval_framework.datasets.mesh_views import mesh_source_identity, render_soft_rgb, resize_view_tensor
 from eval_framework.registry import register_dataset
 
 
 class SynthSceneHandle(SceneHandle):
     """Wraps a `synth_scene` dictionary with the unified SceneHandle API."""
 
-    def __init__(self, scene_id: Any, sc: Dict[str, Any], capabilities: DatasetCapabilities) -> None:
+    def __init__(self, scene_id: Any, sc: Dict[str, Any], capabilities: DatasetCapabilities, image_size: int = 224) -> None:
         super().__init__(dataset_name="synth", scene_id=scene_id, capabilities=capabilities, unit=float(sc["unit"]))
         self.sc = sc
+        self.image_size = image_size
+
+    def cache_identity(self):
+        from synth_scene import __file__ as source
+
+        return super().cache_identity(), mesh_source_identity(source)
 
     def points_3d(self, max_points: int = 512):
         return self.sc["pts"][:max_points]
@@ -29,6 +36,11 @@ class SynthSceneHandle(SceneHandle):
 
         return sample_random_cams(rng, n, gt, self.sc)
 
+    def sample_scaled_cams(self, rng: np.random.Generator, scales: np.ndarray, gt: Dict[str, Any]) -> Dict[str, Any]:
+        from synth_scene import sample_random_cams
+
+        return sample_random_cams(rng, len(scales), gt, self.sc, scales=scales)[0]
+
     def cam_valid(self, cam: Dict[str, Any]) -> np.ndarray:
         from synth_scene import cam_valid
 
@@ -38,12 +50,19 @@ class SynthSceneHandle(SceneHandle):
         from synth_scene import render_batch
 
         rgb, _ = render_batch(self.sc["mesh"], cam)
+        rgb = resize_view_tensor(rgb, self.image_size, "bilinear")
         return rgb.permute(0, 2, 3, 1).mul(255.0).round().clamp(0, 255).byte().cpu().numpy()
+
+    def render_optimization_rgb(self, cam):
+        from synth_scene import _renderer, to_p3d
+
+        return render_soft_rgb(self.sc["mesh"], cam, self.image_size, to_p3d, _renderer)
 
     def render_masks(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
         from synth_scene import render_instances
 
-        return render_instances(self.sc, cam).cpu().numpy().astype(np.int32)
+        masks = render_instances(self.sc, cam)
+        return resize_view_tensor(masks[:, None], self.image_size, "nearest-exact")[:, 0].cpu().numpy().astype(np.int32)
 
     def render_depth(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
         from pytorch3d.structures import Meshes
@@ -60,7 +79,8 @@ class SynthSceneHandle(SceneHandle):
                 batch = idx_cams(cam, slice(i, i + bs))
                 z = _renderer.rasterizer(geom.extend(n_cams(batch)), cameras=to_p3d(batch)).zbuf[..., 0]
                 depths.append(z / self.unit)
-        return torch.cat(depths, dim=0).cpu().numpy().astype(np.float32)
+        depth = torch.cat(depths, dim=0)
+        return resize_view_tensor(depth[:, None], self.image_size, "nearest-exact")[:, 0].cpu().numpy()
 
 
 @register_dataset("synth", aliases=["synthetic", "synth_scene", "procedural"])
@@ -90,10 +110,11 @@ class SynthDatasetAdapter(BaseDatasetAdapter):
             camera_params=True,
             live_render=True,
             optimization=True,
+            differentiable_rgb=True,
         )
 
     def load_scene(self, scene_id: Any) -> SceneHandle:
         from synth_scene import make_scene
 
         sc = make_scene(int(scene_id))
-        return SynthSceneHandle(scene_id=int(scene_id), sc=sc, capabilities=self.capabilities())
+        return SynthSceneHandle(scene_id=int(scene_id), sc=sc, capabilities=self.capabilities(), image_size=self.image_size)

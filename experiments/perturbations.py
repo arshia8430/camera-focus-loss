@@ -139,6 +139,27 @@ def _index_cam(cam: Dict[str, Any], mask: np.ndarray) -> Dict[str, Any]:
     return {k: v[mask] for k, v in cam.items()}
 
 
+def sample_scaled_cameras(gt_cam, rng, scales, unit):
+    """Apply mixed local translation, rotation and focal changes to one anchor."""
+    from scipy.spatial.transform import Rotation
+
+    gt = cam_to_numpy(gt_cam)
+    n = len(scales)
+    scales = np.asarray(scales)[:, None]
+    r = gt["R"][0]
+    offsets = rng.uniform(-1, 1, (n, 3)) * [1.5, 0.2, 1.0] * scales * unit
+    angles = rng.uniform(-1, 1, (n, 3)) * [15, 85, 15] * scales
+    focal = np.exp(rng.uniform(-1, 1, (n, 1)) * np.log(2) * scales)[:, 0]
+    k = np.repeat(gt["K"], n, axis=0)
+    k[:, 0, 0] *= focal
+    k[:, 1, 1] *= focal
+    return cam_to_backend({
+        "K": k,
+        "R": r @ Rotation.from_euler("xyz", angles, degrees=True).as_matrix(),
+        "t": gt["t"] + offsets @ r.T,
+    }, gt_cam)
+
+
 def build_pair_suite(
     scene_handle,
     rng: np.random.Generator,
@@ -149,32 +170,44 @@ def build_pair_suite(
     prerendered = scene_handle.get_prerendered_pairs(rng, max_pairs=n_pairs)
     if prerendered is not None:
         return prerendered
+    if not scene_handle.capabilities.live_render:
+        raise ValueError(f"No exported pairs for scene {scene_handle.scene_id}")
 
     gt = scene_handle.sample_gt(rng)
+    levels = np.asarray(scales, dtype=np.float32)
+    if not len(levels):
+        levels = np.linspace(0.1, 1.0, min(5, n_pairs), dtype=np.float32)
+    levels = rng.permutation(levels)
+    quotas = np.bincount(np.arange(n_pairs) % len(levels), minlength=len(levels))
     collected_cams = []
     collected_scales = []
-    attempts = 0
-    needed = n_pairs
-    while needed > 0 and attempts < 12:
-        attempts += 1
-        batch_n = max(needed * 3, 24)
-        cand, s_vals = scene_handle.sample_random_cams(rng, batch_n, gt)
+    for _ in range(12):
+        if not quotas.any():
+            break
+        indices = np.repeat(np.arange(len(levels)), quotas * 3)
+        cand = scene_handle.sample_scaled_cams(rng, levels[indices], gt)
         valid = scene_handle.cam_valid(cand)
-        if valid.any():
-            valid_cam = _index_cam(cand, valid)
-            valid_s = np.asarray(s_vals, dtype=np.float32)[valid]
-            take = min(needed, len(valid_s))
-            mask = np.zeros(len(valid_s), dtype=bool)
-            mask[:take] = True
-            collected_cams.append(_index_cam(valid_cam, mask))
-            collected_scales.append(valid_s[:take])
-            needed -= take
+        take = np.zeros(len(indices), dtype=bool)
+        for i in np.flatnonzero(quotas):
+            eligible = np.flatnonzero(valid & (indices == i))[:quotas[i]]
+            take[eligible] = True
+            quotas[i] -= len(eligible)
+        if take.any():
+            collected_cams.append(_index_cam(cand, take))
+            collected_scales.append(levels[indices[take]])
 
     if not collected_cams:
-        raise RuntimeError(f"Could not sample valid camera pairs for {scene_handle.dataset_name} scene {scene_handle.scene_id}")
+        raise ValueError(f"Could not sample valid camera pairs for {scene_handle.dataset_name} scene {scene_handle.scene_id}")
 
     cand_all = _concat_cams(collected_cams)
     scales_all = np.concatenate(collected_scales, axis=0)
+    # Interleave proposal levels so a capped scene still spans its sampled range.
+    groups = [np.flatnonzero(scales_all == scale) for scale in np.unique(scales_all)]
+    order = np.concatenate([group for group in groups])
+    positions = np.concatenate([np.arange(len(group)) for group in groups])
+    order = order[np.argsort(positions, kind="stable")]
+    cand_all = {k: v[order.tolist()] for k, v in cand_all.items()}
+    scales_all = scales_all[order]
     n_actual = len(scales_all)
     gt_np = cam_to_numpy(gt)
     target_cam = cam_to_backend(
@@ -217,18 +250,15 @@ def build_sensitivity_suite(
             for mag in mags.tolist():
                 records.append({"anchor": anchor_idx, "factor": factor, "axis": axis_label, "magnitude": float(mag)})
 
-        # Translation along +/- right and forward
-        trans_mags = [-m for m in reversed(sens_cfg.trans_steps_m)] + list(sens_cfg.trans_steps_m)
-        add_sweep("translation", "right", trans_mags, apply_translation_sweep(gt, scene_handle.unit, trans_mags, "right"))
-        add_sweep("translation", "forward", sens_cfg.trans_steps_m, apply_translation_sweep(gt, scene_handle.unit, sens_cfg.trans_steps_m, "forward"))
+        trans_mags = sorted({0, *sens_cfg.trans_steps_m, *(-m for m in sens_cfg.trans_steps_m)})
+        rot_mags = sorted({0, *sens_cfg.rot_steps_deg, *(-a for a in sens_cfg.rot_steps_deg)})
+        for axis in ("right", "forward", "up"):
+            add_sweep("translation", axis, trans_mags, apply_translation_sweep(gt, scene_handle.unit, trans_mags, axis))
+        for axis in ("yaw", "pitch", "roll"):
+            add_sweep("rotation", axis, rot_mags, apply_rotation_sweep(gt, rot_mags, axis))
 
-        # Rotation along yaw and pitch
-        rot_mags = [-a for a in reversed(sens_cfg.rot_steps_deg)] + list(sens_cfg.rot_steps_deg)
-        add_sweep("rotation", "yaw", rot_mags, apply_rotation_sweep(gt, rot_mags, "yaw"))
-        add_sweep("rotation", "pitch", sens_cfg.rot_steps_deg, apply_rotation_sweep(gt, sens_cfg.rot_steps_deg, "pitch"))
-
-        # Focal length ratios
-        add_sweep("focal", "focal_ratio", sens_cfg.focal_ratios, apply_focal_sweep(gt, sens_cfg.focal_ratios))
+        ratios = sorted({1.0, *sens_cfg.focal_ratios})
+        add_sweep("focal", "focal_ratio", ratios, apply_focal_sweep(gt, ratios))
 
     if not records:
         return None

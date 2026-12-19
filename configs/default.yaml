@@ -4,7 +4,7 @@ image_size: 224
 output_dir: results/eval_benchmark
 cache_enabled: true
 
-# Selective dataset execution: uncomment hssd or intergs (once added) to include them.
+# Uncomment hssd or intergs to add them to the run.
 datasets:
   - synth
   # - hssd
@@ -20,9 +20,9 @@ dataset_options:
     n_pairs_per_scene: 16
     perturbation_scales: [0.15, 0.35, 0.65, 1.0]
   intergs:
-    scenes: [0, 1, 2]
+    scenes: []
     n_pairs_per_scene: 16
-    root: null   # Set to InteriorGS dataset path once integrated
+    root: null   # Local root of exported pairs or native InteriorGS scene folders
     mode: auto
 
 # Selective metric execution across all 4 categories
@@ -31,6 +31,7 @@ metrics:
     - Hard
     - Soft
     - SoftGrid
+    - P-MSE
     - SE3-geo
     - Dir-only
     - Ray-Plucker
@@ -51,6 +52,7 @@ metrics:
   region:
     - IoU
     - Dice
+    - Micro-IoU
     - Boundary F-score
   boundary_tolerance_px: 2.0
   checkpoints:

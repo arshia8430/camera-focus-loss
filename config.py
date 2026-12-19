@@ -46,9 +46,13 @@ def _ensure_cuda_runtime():
     ctypes.CDLL(libs[0], mode=ctypes.RTLD_GLOBAL)
 
 
-_ensure_cuda_runtime()
-
-dev = torch.device("cuda")
+dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if dev.type == "cuda":
+    try:
+        _ensure_cuda_runtime()
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"pytorch3d", "pytorch3d._C"}:
+            raise
 
 # --------------------------------------------------------------------------------------
 # Data / rendering

@@ -58,3 +58,7 @@ class BaseMetric:
 
     def evaluate(self, ctx: MetricContext) -> MetricResult:
         raise NotImplementedError
+
+    def rgb_objective(self, device):
+        """Return a differentiable minimization loss over (candidate, target) RGB tensors."""
+        raise NotImplementedError

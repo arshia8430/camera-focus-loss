@@ -114,7 +114,7 @@ class GeometricLossMetric(BaseMetric):
             return MetricResult(
                 None,
                 status="unavailable",
-                reason=f"Geometric backend (`losses.py` / CUDA / PyTorch3D) unavailable: {type(exc).__name__}: {exc}",
+                reason=f"PyTorch camera-loss backend unavailable: {type(exc).__name__}: {exc}",
             )
 
         if self.loss_key not in LOSSES:

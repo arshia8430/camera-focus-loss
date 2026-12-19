@@ -19,6 +19,8 @@ def _save(fig, path: Path, dpi: int = 150) -> str:
 
 
 def plot_distributions(df: pd.DataFrame, dist_df: pd.DataFrame, out_path: Path, dpi: int = 150) -> str | None:
+    if dist_df.empty:
+        return None
     avail = dist_df[dist_df["count"] > 0]
     if avail.empty:
         return None
@@ -57,14 +59,12 @@ def plot_correlations(corr_df: pd.DataFrame, rank_df: pd.DataFrame, out_path: Pa
     fig.colorbar(im, ax=ax0, fraction=0.046, pad=0.04)
 
     if not rank_df.empty:
-        ref = rank_df["reference"].iloc[0]
-        sub = rank_df[rank_df["reference"] == ref].dropna(subset=["spearman_rho"]).sort_values("spearman_rho")
-        ax1.barh(sub["metric"], sub["spearman_rho"], color="#0ea5e9")
-        ax1.set_xlim(-1.0, 1.0)
-        ax1.axvline(0.0, color="#334155", linewidth=0.8)
-        ax1.set_title(f"Ranking Agreement vs. {ref}")
-        ax1.set_xlabel("Spearman rho")
-        ax1.grid(axis="x", alpha=0.25)
+        ranks = rank_df.pivot(index="metric", columns="reference", values="spearman_rho")
+        rank_plot = ax1.imshow(ranks, cmap="coolwarm", vmin=-1.0, vmax=1.0, aspect="auto")
+        ax1.set_xticks(range(len(ranks.columns)), ranks.columns, rotation=45, ha="right", fontsize=8)
+        ax1.set_yticks(range(len(ranks.index)), ranks.index, fontsize=8)
+        ax1.set_title("Mean per-scene ranking agreement")
+        fig.colorbar(rank_plot, ax=ax1, fraction=0.046, pad=0.04)
     else:
         ax1.axis("off")
     fig.tight_layout()
@@ -74,13 +74,13 @@ def plot_correlations(corr_df: pd.DataFrame, rank_df: pd.DataFrame, out_path: Pa
 def plot_sensitivity(df_sens: pd.DataFrame, metric_specs: Dict[str, Any], out_path: Path, dpi: int = 150) -> str | None:
     if df_sens.empty:
         return None
-    factors = [f for f in ("translation", "rotation", "focal") if f in df_sens["factor"].unique()]
-    if not factors:
-        return None
-    fig, axes = plt.subplots(1, len(factors), figsize=(5.2 * len(factors), 4.2), squeeze=False)
-    for idx, factor in enumerate(factors):
-        ax = axes[0][idx]
-        sub = df_sens[df_sens["factor"] == factor].copy()
+    groups = list(df_sens.groupby(["factor", "axis"], sort=False))
+    columns = min(3, len(groups))
+    rows = int(np.ceil(len(groups) / columns))
+    fig, axes = plt.subplots(rows, columns, figsize=(5.2 * columns, 3.8 * rows), squeeze=False)
+    colors = {name: plt.get_cmap("tab20")(i % 20) for i, name in enumerate(metric_specs)}
+    for ax, ((factor, axis), sub) in zip(axes.flat, groups):
+        sub = sub.copy()
         x_vals = np.abs(np.log(np.maximum(sub["magnitude"].to_numpy(dtype=float), 1e-8))) if factor == "focal" else np.abs(sub["magnitude"].to_numpy(dtype=float))
         sub["_x"] = x_vals
         for m_name, spec in metric_specs.items():
@@ -95,14 +95,19 @@ def plot_sensitivity(df_sens: pd.DataFrame, metric_specs: Dict[str, Any], out_pa
             norm = (vals - lo) / (hi - lo)
             if spec.higher_is_better:
                 norm = 1.0 - norm
-            ax.plot(grp.index.to_numpy(), norm, marker="o", linewidth=1.6, markersize=4, label=m_name)
-        ax.set_title(f"Normalized Response to {factor.title()}")
+            ax.plot(grp.index.to_numpy(), norm, marker="o", linewidth=1.6, markersize=4,
+                    color=colors[m_name], label=m_name)
+        ax.set_title(f"{factor.title()} · {axis}")
         ax.set_xlabel("|log(f/f*)|" if factor == "focal" else ("|deg|" if factor == "rotation" else "|metres|"))
         ax.set_ylabel("Normalized Dissimilarity (0 -> 1)")
         ax.grid(alpha=0.25)
-        if idx == len(factors) - 1:
-            ax.legend(fontsize=7, bbox_to_anchor=(1.02, 1.0), loc="upper left")
-    fig.tight_layout()
+    for ax in axes.flat[len(groups):]:
+        ax.axis("off")
+    handles = {label: item for ax in axes.flat for item, label in zip(*ax.get_legend_handles_labels())}
+    if handles:
+        fig.legend(handles.values(), handles.keys(), fontsize=7, ncols=min(5, len(handles)), loc="lower center")
+        fig.subplots_adjust(bottom=0.13)
+    fig.tight_layout(rect=(0, 0.1, 1, 1))
     return _save(fig, out_path, dpi)
 
 
@@ -127,7 +132,8 @@ def plot_separability(
 
     if not sep_df.empty:
         s = sep_df.sort_values("roc_auc")
-        ax1.barh(s["metric"], s["roc_auc"], color="#10b981")
+        labels = s["metric"] if s["label_rule"].nunique() == 1 else s["metric"] + " (" + s["label_rule"].str.split().str[0] + ")"
+        ax1.barh(labels, s["roc_auc"], color="#10b981")
         ax1.set_xlim(0.0, 1.05)
         ax1.axvline(0.5, color="#334155", linestyle="--", linewidth=0.8)
         ax1.set_title("Separability ROC-AUC")
@@ -148,25 +154,26 @@ def plot_optimization_trajectories(
     sub = traj_df[traj_df["optimizer"] != "initial"]
     if sub.empty:
         return None
-    panels = [("rot_deg", "Rotation Error (deg)"), ("trans_m", "Translation Error (m)")]
-    for candidate in ("IoU", "DINOv2", "SSIM", "LPIPS"):
-        if candidate in sub.columns and sub[candidate].notna().any():
-            panels.append((candidate, candidate))
-    panels = panels[:4]
-    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 3.8), squeeze=False)
-    for idx, (col, title) in enumerate(panels):
-        ax = axes[0][idx]
+    panels = [("rot_deg", "Rotation error (deg) ↓"), ("trans_m", "Translation error (m) ↓"),
+              ("logf", "Absolute log-focal error ↓"), ("pose_success", "Pose success ↑")]
+    panels += [(name, f"{name} {'↑' if spec.higher_is_better else '↓'}")
+               for name, spec in metric_specs.items() if name in sub and sub[name].notna().any()]
+    cols = min(4, len(panels))
+    rows = int(np.ceil(len(panels) / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 2.9 * rows), squeeze=False)
+    for ax, (col, title) in zip(axes.flat, panels):
         for opt_name, grp in sub.groupby("optimizer"):
             curve = grp.groupby("step")[col].mean().sort_index()
             ax.plot(curve.index.to_numpy(), curve.to_numpy(), marker="o", markersize=3.5, label=opt_name)
         ax.set_title(title)
         ax.set_xlabel("Step")
         ax.grid(alpha=0.25)
-        if idx == len(panels) - 1:
-            ax.legend(fontsize=7)
-    _ = metric_specs
+    for ax in axes.flat[len(panels):]:
+        ax.axis("off")
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    fig.legend(handles, labels, fontsize=8, loc="lower center", ncols=min(5, len(labels)))
     fig.suptitle("Optimization Trajectories Across Evaluators", fontsize=12)
-    fig.tight_layout()
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
     return _save(fig, out_path, dpi)
 
 
@@ -196,7 +203,7 @@ def generate_dataset_plots(
     p = plot_separability(roc_curves, sep_df, out_dir / "plots" / "separability_roc.png", dpi=dpi)
     if p:
         plots["separability"] = p
-    if opt_res.get("status") == "ok":
+    if not opt_res.get("trajectory", pd.DataFrame()).empty and not opt_res.get("final", pd.DataFrame()).empty:
         p = plot_optimization_trajectories(
             opt_res["trajectory"], metric_specs, out_dir / "plots" / "optimization_curves.png", dpi=dpi
         )
@@ -210,11 +217,13 @@ def generate_cross_dataset_plots(
     cross_rank_df: pd.DataFrame,
     out_dir: Path,
     dpi: int = 150,
+    cross_opt_df: pd.DataFrame | None = None,
 ) -> Dict[str, str]:
     plots: Dict[str, str] = {}
     if not cross_sep_df.empty and "dataset" in cross_sep_df.columns:
-        piv = cross_sep_df.pivot(index="metric", columns="dataset", values="roc_auc")
+        piv = cross_sep_df.pivot(index=["label_rule", "metric"], columns="dataset", values="roc_auc")
         if not piv.empty:
+            piv.index = [f"{metric} · {rule.split()[0]}" for rule, metric in piv.index]
             fig, ax = plt.subplots(figsize=(max(6, 2.5 * len(piv.columns) + 3), max(4, 0.35 * len(piv))))
             piv.plot(kind="barh", ax=ax)
             ax.set_xlim(0.0, 1.05)
@@ -224,15 +233,28 @@ def generate_cross_dataset_plots(
             plots["cross_separability"] = _save(fig, out_dir / "cross_dataset_separability.png", dpi=dpi)
 
     if not cross_rank_df.empty and "dataset" in cross_rank_df.columns:
-        ref = cross_rank_df["reference"].iloc[0]
-        sub = cross_rank_df[cross_rank_df["reference"] == ref]
-        piv = sub.pivot(index="metric", columns="dataset", values="spearman_rho")
-        if not piv.empty:
+        refs = ["Region (IoU)", "Perceptual (DINOv2)"]
+        refs = [ref for ref in refs if ref in cross_rank_df["reference"].values] or [cross_rank_df["reference"].iloc[0]]
+        for ref in refs:
+            sub = cross_rank_df[cross_rank_df["reference"] == ref]
+            piv = sub.pivot(index="metric", columns="dataset", values="spearman_rho").dropna(how="all")
+            if piv.empty:
+                continue
             fig, ax = plt.subplots(figsize=(max(6, 2.5 * len(piv.columns) + 3), max(4, 0.35 * len(piv))))
             piv.plot(kind="barh", ax=ax)
             ax.set_xlim(-1.0, 1.0)
             ax.set_title(f"Cross-Dataset Ranking Agreement vs. {ref}")
             ax.set_xlabel("Spearman rho")
             ax.grid(axis="x", alpha=0.25)
-            plots["cross_ranking"] = _save(fig, out_dir / "cross_dataset_ranking.png", dpi=dpi)
+            suffix = refs.index(ref)
+            plots[f"cross_ranking_{ref}"] = _save(fig, out_dir / f"cross_dataset_ranking_{suffix}.png", dpi=dpi)
+    if cross_opt_df is not None and not cross_opt_df.empty:
+        fig, axes = plt.subplots(1, 2, figsize=(11, max(4, 0.6 * cross_opt_df.optimizer.nunique())))
+        for ax, col, label in zip(axes, ("pose_success", "ttc"), ("Final pose success ↑", "Steps to stable success ↓")):
+            pivot = cross_opt_df.pivot(index="optimizer", columns="dataset", values=col)
+            pivot.plot(kind="barh", ax=ax, legend=ax is axes[1])
+            ax.set_xlabel(label)
+            ax.grid(axis="x", alpha=0.25)
+        fig.tight_layout()
+        plots["cross_optimization"] = _save(fig, out_dir / "cross_dataset_optimization.png", dpi=dpi)
     return plots

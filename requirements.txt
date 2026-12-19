@@ -1,5 +1,5 @@
-# Python >= 3.10, a CUDA 12 GPU is required.
-# torch and pytorch3d must be installed first (see scripts/install_colab.sh for a working recipe).
+# Python >= 3.10. Install a matching CUDA build of PyTorch and PyTorch3D
+# for live mesh rendering (see run_kaggle.ipynb and scripts/install_colab.sh).
 torch
 pytorch3d
 fvcore
@@ -10,3 +10,6 @@ pandas
 matplotlib
 pillow
 transformers
+pyyaml
+trimesh
+huggingface_hub

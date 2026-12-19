@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import numpy as np
+import pandas as pd
 from PIL import Image
 import pytest
 
@@ -26,6 +28,7 @@ from eval_framework.metrics import build_selected_metrics
 from eval_framework.metrics.base import MetricContext
 from eval_framework.metrics.image import compute_mse, compute_msssim, compute_psnr, compute_ssim
 from eval_framework.metrics.region import instance_boundary_fscore
+from eval_framework.evaluation.separability import compute_pr_auc
 from eval_framework.pipeline import run_pipeline
 from eval_framework.registry import METRIC_REGISTRY
 from experiments.perturbations import (
@@ -239,6 +242,35 @@ def test_intergs_unavailable_and_prerendered(tmp_path: Path):
     sc_handle = adapter_ok.load_scene("scene_a")
     pairs = sc_handle.get_prerendered_pairs(np.random.default_rng(0))
     assert pairs is not None and pairs["target_rgb"].shape == (1, 32, 32, 3)
+    assert pairs["target_cam"]["K"][0, 0, 0] == pytest.approx(224)
+
+
+def test_native_interiorgs_camera_transform_and_resolution(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from eval_framework.datasets.intergs_live import InteriorGSLiveScene
+
+    k = [[224, 0, 112], [0, 224, 112], [0, 0, 1]]
+    r = [[0, -1, 0], [1, 0, 0], [0, 0, 1]]
+    t = [2, 3, 4]
+    (tmp_path / "cameras.json").write_text(json.dumps({"cameras": [{"K": k, "R": r, "t": t}]}))
+    scene = InteriorGSLiveScene("test", tmp_path, 32)
+    scene.sh_degree = 0
+    scene._data = (torch.zeros(1, 3),) * 5
+
+    def rasterize(*args, sh_degree, render_mode, **kwargs):
+        view, intrinsics, width, height = args[5:]
+        assert view[0, :3, :3].tolist() == np.transpose(r).tolist()
+        assert view[0, :3, 3].tolist() == [-3, 2, -4]
+        assert intrinsics[0, 0, 0] == width
+        channels = 1 if render_mode == "ED" else 3
+        return torch.ones(1, height, width, channels), torch.ones(1, height, width, 1), {}
+
+    monkeypatch.setitem(sys.modules, "gsplat", SimpleNamespace(rasterization=rasterize))
+    camera = scene.sample_gt(np.random.default_rng(42))
+    assert scene.render_rgb(camera).shape == (1, 32, 32, 3)
+    assert scene.render_depth(camera).shape == (1, 32, 32)
+    assert scene.cam_valid(camera).tolist() == [True]
 
 
 def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
@@ -293,3 +325,90 @@ def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
     # ROC-AUC and separability sanity check
     fpr, tpr, auc = compute_roc_curve(np.array([1, 1, 0, 0]), np.array([0.9, 0.8, 0.2, 0.1]))
     assert auc == pytest.approx(1.0) and fpr[0] == 0.0 and tpr[-1] == 1.0
+
+
+def test_tied_separability_is_invariant_to_pair_order():
+    labels = np.array([0, 1, 0, 1])
+    scores = np.ones(4)
+    for order in [np.arange(4), np.arange(4)[::-1]]:
+        x, y, roc = compute_roc_curve(labels[order], scores[order])
+        assert list(x) == list(y) == [0, 1]
+        assert roc == pytest.approx(0.5)
+        assert compute_pr_auc(labels[order], scores[order]) == pytest.approx(0.5)
+
+
+def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
+    torch = pytest.importorskip("torch")
+    from dataclasses import replace
+
+    class DifferentiableMock(_MockSceneHandle):
+        def render_optimization_rgb(self, cam):
+            x = torch.linspace(-1, 1, self.img_size, device=cam["t"].device)
+            yy, xx = torch.meshgrid(x, x, indexing="ij")
+            t = cam["t"][:, :, None, None]
+            angle = cam["R"][:, 0, 2, None, None]
+            focal = cam["K"][:, 0, 0, None, None] / self.img_size
+            return torch.stack([torch.sigmoid(4 * (xx - t[:, 0] + angle)),
+                                torch.sigmoid(4 * (yy - t[:, 1])),
+                                torch.sigmoid(focal * (xx + yy - t[:, 2]))], dim=1)
+
+    class LiveAdapter(_MockAdapter):
+        def capabilities(self):
+            return replace(super().capabilities(), optimization=True, differentiable_rgb=True)
+
+        def load_scene(self, scene_id):
+            sc = DifferentiableMock(scene_id, self.image_size)
+            sc.capabilities = self.capabilities()
+            return sc
+
+    options = DatasetOptions(scenes=[1, 2], n_pairs_per_scene=8, perturbation_scales=[0.1, 0.3])
+    cfg = EvalConfig(image_size=32, output_dir=str(tmp_path), datasets=["mock_synth"],
+                     dataset_options={"mock_synth": options})
+    cfg.metrics.geometric = ["Hard", "Soft", "SoftGrid", "P-MSE"]
+    cfg.metrics.image = ["MSE", "SSIM"]
+    cfg.metrics.perceptual = []
+    cfg.metrics.region = ["IoU"]
+    cfg.evaluation.max_samples = 12
+    cfg.evaluation.sensitivity.enabled = False
+    cfg.optimization.metrics = ["Hard", "Soft", "SoftGrid", "P-MSE", "MSE", "IoU"]
+    cfg.optimization.allow_differentiable_image = True
+    cfg.optimization.max_samples = 4
+    cfg.optimization.steps = 49
+    cfg.optimization.snap_every = 20
+    cfg.visualization.num_samples = 1
+    manifest = run_pipeline(cfg, dataset_adapters={"mock_synth": LiveAdapter(options, image_size=32)})
+    dataset = manifest["datasets"]["mock_synth"]
+    assert dataset["optimization_status"] == "partial"
+    assert dataset["n_pairs"] == 12
+    methods = {r["optimizer"]: r["status"] for r in dataset["optimizer_statuses"]}
+    assert methods == dict(Hard="ok", Soft="ok", SoftGrid="ok", **{"P-MSE": "ok", "MSE": "ok", "IoU": "unsupported_optimizer"})
+    root = tmp_path / "mock_synth"
+    pairs = pd.read_csv(root / "pairs_metrics.csv")
+    assert set(pairs["perturbation_scale"].round(3)) == {0.1, 0.3}
+    assert pairs.groupby("scene").size().tolist() == [6, 6]
+    trace = pd.read_csv(root / "optimization_trajectory.csv")
+    final = pd.read_csv(root / "optimization_final.csv")
+    assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 20, 40, 49]
+    assert final.groupby("optimizer")["sample_uid"].apply(frozenset).nunique() == 1
+    for label in ("Hard", "Soft", "SoftGrid", "P-MSE", "MSE"):
+        start = trace[(trace.optimizer == label) & (trace.step == 0)].objective_loss.mean()
+        end = final[final.optimizer == label].objective_loss.mean()
+        assert np.isfinite(end) and end < start
+    assert list((root / "visual_cards").glob("opt_*.png"))
+    assert list((root / "visual_cards").glob("opt_*.gif"))
+    assert (root / "plots" / "optimization_curves.png").is_file()
+    assert (tmp_path / "cross_dataset_optimization.csv").is_file()
+
+
+def test_differentiable_structural_scores_match_eval_metrics():
+    torch = pytest.importorskip("torch")
+    from eval_framework.metrics.image import MSSSIMMetric, SSIMMetric
+
+    a = torch.rand(2, 3, 32, 33, generator=torch.Generator().manual_seed(7), requires_grad=True)
+    b = 0.7 * a.detach() + 0.3 * torch.flip(a.detach(), dims=(-1,))
+    a_np, b_np = [x.detach().permute(0, 2, 3, 1).numpy() for x in (a, b)]
+    for metric, reference in [(SSIMMetric(), compute_ssim), (MSSSIMMetric(), compute_msssim)]:
+        loss = metric.rgb_objective(a.device)(a, b)
+        assert np.allclose((1 - loss).detach().numpy(), reference(a_np, b_np), atol=3e-6)
+        (grad,) = torch.autograd.grad(loss.sum(), a)
+        assert torch.isfinite(grad).all() and grad.abs().max() > 0

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import json
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -11,7 +12,7 @@ from typing import Any, Dict, List, Optional
 class DatasetOptions:
     """Dataset-specific selection and sampling options."""
 
-    scenes: List[int] = field(default_factory=lambda: [10, 11, 12, 13, 14])
+    scenes: List[int | str] = field(default_factory=lambda: [10, 11, 12, 13, 14])
     n_pairs_per_scene: int = 24
     perturbation_scales: List[float] = field(default_factory=lambda: [0.15, 0.35, 0.65, 1.0])
     # Optional path / mode overrides for external datasets (e.g. InteriorGS).
@@ -41,6 +42,7 @@ class MetricsSelection:
             "Hard",
             "Soft",
             "SoftGrid",
+            "P-MSE",
             "SE3-geo",
             "Dir-only",
             "Ray-Plucker",
@@ -52,7 +54,7 @@ class MetricsSelection:
     perceptual: List[str] = field(
         default_factory=lambda: ["LPIPS", "DINOv2", "DINOv3", "CLIP", "SigLIP 2", "Perception Encoder"]
     )
-    region: List[str] = field(default_factory=lambda: ["IoU", "Dice", "Boundary F-score"])
+    region: List[str] = field(default_factory=lambda: ["IoU", "Dice", "Micro-IoU", "Boundary F-score"])
     boundary_tolerance_px: float = 2.0
     checkpoints: CheckpointsConfig = field(default_factory=CheckpointsConfig)
 
@@ -132,7 +134,7 @@ class EvalConfig:
         default_factory=lambda: {
             "synth": DatasetOptions(),
             "hssd": DatasetOptions(scenes=[10, 11, 12], n_pairs_per_scene=16),
-            "intergs": DatasetOptions(scenes=[0, 1, 2], n_pairs_per_scene=16, root=None),
+            "intergs": DatasetOptions(scenes=[], n_pairs_per_scene=16),
         }
     )
     metrics: MetricsSelection = field(default_factory=MetricsSelection)
@@ -146,16 +148,66 @@ class EvalConfig:
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
+    def validate(self) -> None:
+        if not self.datasets or len(self.datasets) != len(set(self.datasets)):
+            raise ValueError("datasets must contain distinct dataset names")
+        if not isinstance(self.seed, int) or not 0 <= self.seed < 2**32:
+            raise ValueError("seed must be an integer in [0, 2**32)")
+        if not isinstance(self.image_size, int) or self.image_size < 2:
+            raise ValueError("image_size must be an integer of at least 2")
+        opt, ev, vis = self.optimization, self.evaluation, self.visualization
+        limits = {
+            "evaluation.max_samples": ev.max_samples,
+            "optimization.max_samples": opt.max_samples,
+            "optimization.steps": opt.steps,
+            "optimization.snap_every": opt.snap_every,
+            "evaluation.top_k": ev.top_k,
+            "visualization.dpi": vis.dpi,
+        }
+        for field_name, value in limits.items():
+            if value is None and field_name.endswith("max_samples"):
+                continue
+            if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+                raise ValueError(f"{field_name} must be a positive integer")
+        if not math.isfinite(opt.lr) or opt.lr <= 0:
+            raise ValueError("optimization.lr must be finite and positive")
+        if vis.num_samples < 0 or ev.sensitivity.n_anchors_per_scene < 0:
+            raise ValueError("Visualization and sensitivity sample counts must be nonnegative")
+        if any(not math.isfinite(x) or x <= 0 for x in ev.sensitivity.focal_ratios):
+            raise ValueError("Sensitivity focal ratios must be finite and positive")
+        if any(not math.isfinite(x) or x < 0 for x in ev.sensitivity.trans_steps_m + ev.sensitivity.rot_steps_deg):
+            raise ValueError("Sensitivity translation and rotation magnitudes must be finite and nonnegative")
+        if not math.isfinite(self.metrics.boundary_tolerance_px) or self.metrics.boundary_tolerance_px < 0:
+            raise ValueError("Boundary tolerance must be finite and nonnegative")
+        sep = ev.separability
+        if not 0 <= sep.negative_miou_max < sep.positive_miou_min <= 1:
+            raise ValueError("Separability requires 0 <= negative_miou_max < positive_miou_min <= 1")
+        if not (0 <= sep.positive_rot_deg_max < sep.negative_rot_deg_min <= 180
+                and 0 <= sep.positive_trans_m_max < sep.negative_trans_m_min):
+            raise ValueError("Separability pose thresholds must leave room between the positive and negative classes")
+        for name, options in self.dataset_options.items():
+            if not isinstance(options.n_pairs_per_scene, int) or options.n_pairs_per_scene < 1:
+                raise ValueError(f"{name}.n_pairs_per_scene must be a positive integer")
+            levels = options.perturbation_scales
+            if any(not math.isfinite(x) or x < 0 for x in levels) or len(levels) != len(set(levels)):
+                raise ValueError(f"{name}.perturbation_scales must contain distinct finite nonnegative numbers")
+            if options.mode not in {"auto", "prerendered", "live"}:
+                raise ValueError(f"Unknown dataset mode {options.mode!r} for {name}")
+
 
 def _merge_dataclass(cls, raw: Optional[Dict[str, Any]]):
     if raw is None:
         return cls()
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected a mapping for {cls.__name__}")
+    unknown = raw.keys() - cls.__dataclass_fields__.keys()
+    if unknown:
+        raise ValueError(f"Unknown {cls.__name__} settings: {', '.join(sorted(unknown))}")
     kwargs = {}
-    for name, field_def in cls.__dataclass_fields__.items():
+    for name in cls.__dataclass_fields__:
         if name not in raw:
             continue
         val = raw[name]
-        ftype = field_def.type
         if name == "checkpoints" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(CheckpointsConfig, val)
         elif name == "sensitivity" and isinstance(val, dict):
@@ -163,7 +215,11 @@ def _merge_dataclass(cls, raw: Optional[Dict[str, Any]]):
         elif name == "separability" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(SeparabilityConfig, val)
         elif name == "dataset_options" and isinstance(val, dict):
-            kwargs[name] = {k: _merge_dataclass(DatasetOptions, v) for k, v in val.items()}
+            defaults = EvalConfig().dataset_options
+            kwargs[name] = defaults | {
+                k: _merge_dataclass(DatasetOptions, asdict(defaults.get(k, DatasetOptions())) | (v or {}))
+                for k, v in val.items()
+            }
         elif name == "metrics" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(MetricsSelection, val)
         elif name == "evaluation" and isinstance(val, dict):
@@ -173,7 +229,6 @@ def _merge_dataclass(cls, raw: Optional[Dict[str, Any]]):
         elif name == "visualization" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(VisualizationConfig, val)
         else:
-            _ = ftype
             kwargs[name] = val
     return cls(**kwargs)
 
@@ -193,9 +248,7 @@ def load_config(path: str | Path) -> EvalConfig:
     if not isinstance(raw, dict):
         raise ValueError("Configuration root must be a mapping")
     cfg = _merge_dataclass(EvalConfig, raw)
-    # Ensure every enabled dataset has an options entry.
-    for ds_name in cfg.datasets:
-        cfg.dataset_options.setdefault(ds_name, DatasetOptions())
+    cfg.validate()
     return cfg
 
 

@@ -1,7 +1,7 @@
 """Distributional statistics, cross-scene robustness, and outlier/disagreement detection."""
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Dict
 
 import numpy as np
 import pandas as pd
@@ -115,52 +115,32 @@ def detect_outliers_and_disagreements(
         return pd.DataFrame()
 
     aligned_ranks = {}
+    standardized = {}
+    categories = {}
+    scenes = df.get("scene", pd.Series(0, index=df.index))
     for name, spec in metric_specs.items():
         if name not in df.columns:
             continue
-        vals = df[name].to_numpy(dtype=np.float64)
-        valid = np.isfinite(vals)
-        if valid.sum() < 4 or np.nanstd(vals) <= 1e-12:
-            continue
+        vals = df[name].where(np.isfinite(df[name]))
         oriented = vals if spec.higher_is_better else -vals
-        ranks = np.full(len(vals), np.nan)
-        ranks[valid] = stats.rankdata(oriented[valid]) / valid.sum()
-        aligned_ranks[name] = ranks
+        groups = oriented.groupby(scenes, sort=False)
+        std = groups.transform("std")
+        eligible = (groups.transform("count") >= 4) & (std > 1e-12)
+        aligned_ranks[name] = groups.rank(pct=True).where(eligible)
+        standardized[name] = ((oriented - groups.transform("mean")) / std).abs().where(eligible)
+        categories[name] = spec.category
 
-    records: List[Dict[str, object]] = []
-    # Disagreement: spread across category normalized ranks per sample.
-    rank_df = pd.DataFrame(aligned_ranks, index=df.index) if aligned_ranks else pd.DataFrame(index=df.index)
-    for idx, row in df.iterrows():
-        r_vals = rank_df.loc[idx].dropna() if not rank_df.empty else pd.Series(dtype=float)
-        disagreement = float(r_vals.max() - r_vals.min()) if len(r_vals) >= 2 else 0.0
-        max_z = 0.0
-        extreme_metric = ""
-        for name in aligned_ranks:
-            col = df[name].to_numpy(dtype=np.float64)
-            v = row[name]
-            if not np.isfinite(v):
-                continue
-            std = float(np.nanstd(col))
-            if std > 1e-12:
-                z = abs(float(v) - float(np.nanmean(col))) / std
-                if z > max_z:
-                    max_z = z
-                    extreme_metric = name
-        if max_z >= outlier_z_thresh or disagreement >= 0.45:
-            records.append(
-                {
-                    "sample_uid": row.get("sample_uid", idx),
-                    "scene": row.get("scene"),
-                    "rot_deg": row.get("rot_deg"),
-                    "trans_m": row.get("trans_m"),
-                    "logf": row.get("logf"),
-                    "max_abs_z": max_z,
-                    "extreme_metric": extreme_metric,
-                    "rank_disagreement": disagreement,
-                }
-            )
-
-    if not records:
+    if not standardized:
         return pd.DataFrame()
-    out = pd.DataFrame(records).sort_values(["rank_disagreement", "max_abs_z"], ascending=False)
+    z = pd.DataFrame(standardized).fillna(0)
+    ranks = pd.DataFrame(aligned_ranks).T.groupby(categories).mean().T
+    disagreement = (ranks.max(axis=1) - ranks.min(axis=1)).fillna(0)
+    out = df.reindex(columns=["sample_uid", "scene", "rot_deg", "trans_m", "logf"]).copy()
+    if "sample_uid" not in df:
+        out["sample_uid"] = df.index
+    out["max_abs_z"] = z.max(axis=1)
+    out["extreme_metric"] = z.idxmax(axis=1).where(out["max_abs_z"] > 0, "")
+    out["rank_disagreement"] = disagreement
+    out = out[(out["max_abs_z"] >= outlier_z_thresh) | (out["rank_disagreement"] >= 0.45)]
+    out = out.sort_values(["rank_disagreement", "max_abs_z"], ascending=False, kind="stable")
     return out.head(top_n).reset_index(drop=True)

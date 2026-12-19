@@ -1,4 +1,4 @@
-# Multi-dataset comparison config (Synth + HSSD + InteriorGS placeholder)
+# Multi-dataset comparison config (Synth + HSSD + InteriorGS)
 seed: 0
 image_size: 224
 output_dir: results/eval_multi_dataset
@@ -17,15 +17,15 @@ dataset_options:
     scenes: [10, 11, 12]
     n_pairs_per_scene: 16
   intergs:
-    scenes: [0, 1, 2]
+    scenes: [] # Discover folders, or list the specific held-out scene IDs.
     n_pairs_per_scene: 16
     root: null
 
 metrics:
-  geometric: [Hard, Soft, SoftGrid, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
+  geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
   image: [MSE, PSNR, SSIM, MS-SSIM]
   perceptual: [LPIPS, DINOv2, DINOv3, CLIP, SigLIP 2, Perception Encoder]
-  region: [IoU, Dice, Boundary F-score]
+  region: [IoU, Dice, Micro-IoU, Boundary F-score]
 
 evaluation:
   max_samples: null

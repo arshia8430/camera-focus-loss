@@ -55,6 +55,7 @@ def write_dataset_report(
     opt_res: Dict[str, Any],
     plots: Dict[str, str],
     visual_cards: List[Dict[str, str]],
+    run_settings: Dict[str, Any] | None = None,
 ) -> Dict[str, str]:
     """Write structured `report.md` and `report.html` for one dataset."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -74,14 +75,30 @@ def write_dataset_report(
     )
 
     opt_summary = pd.DataFrame()
-    if opt_res.get("status") == "ok" and not opt_res["final"].empty:
+    if not opt_res.get("final", pd.DataFrame()).empty:
         fin = opt_res["final"]
         num_cols = [c for c in ["pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc"] if c in fin.columns]
         extra_cols = [m for m in metric_specs if m in fin.columns and fin[m].notna().any()]
-        opt_summary = fin.groupby("optimizer", sort=False)[num_cols + extra_cols].mean().reset_index()
+        grouped = fin.groupby("optimizer", sort=False)
+        opt_summary = grouped[num_cols + extra_cols].mean()
+        opt_summary["n_samples"] = grouped.size()
+        opt_summary["n_scenes"] = grouped["scene"].nunique()
+        opt_summary = opt_summary.reset_index()
+    opt_statuses = pd.DataFrame(opt_res.get("optimizer_statuses", []))
+    settings_table = pd.DataFrame(list((run_settings or {}).items()), columns=["setting", "value"])
+    interpretation = (
+        "Pose success requires rotation, translation, and absolute log-focal errors below their thresholds. "
+        "Steps to stable success cover the full optimization trace. A failed trial receives the step budget. "
+        "View metrics score rendered checkpoints. Average precision is reported as PR AUC. "
+        "Separability compares pairs within each labeling rule."
+    )
 
     md_sections = [
         f"# Camera Similarity Evaluation Report: `{dataset_name}`",
+        "## Run Settings",
+        _df_to_markdown(settings_table),
+        "[Resolved configuration](../resolved_config.json)",
+        interpretation,
         "## Dataset Capabilities",
         f"```json\n{pd.Series(capabilities_dict).to_json(indent=2)}\n```",
         "## Metric Catalog & Availability",
@@ -101,6 +118,7 @@ def write_dataset_report(
             f"Status: **{opt_res.get('status')}** ({opt_res.get('reason', '')})\n\n"
             + _df_to_markdown(opt_summary, max_rows=30)
         ),
+        _df_to_markdown(opt_statuses),
         "## Analytical Plots",
     ]
     for title, p in plots.items():
@@ -125,7 +143,9 @@ def write_dataset_report(
     )
     card_html = "".join(
         f"<div class='card'><h4>{html.escape(c['sample_uid'])} ({html.escape(c['tag'])})</h4>"
-        f"<img src='{html.escape(_rel_path(c['path'], out_dir))}' style='max-width:100%;'/></div>"
+        f"<img src='{html.escape(_rel_path(c['path'], out_dir))}' style='max-width:100%;'/>"
+        + (f"<a href='{html.escape(_rel_path(c['gif_path'], out_dir))}'>Trajectory GIF</a>" if "gif_path" in c else "")
+        + "</div>"
         for c in visual_cards
     )
     html_doc = f"""<!doctype html>
@@ -139,6 +159,9 @@ h1,h2,h3,h4{{color:#f8fafc;}}
 .card{{margin:16px 0;padding:12px;background:#1e293b;border-radius:8px;}}
 </style></head><body>
 <h1>Camera Similarity Evaluation Report: {html.escape(dataset_name)}</h1>
+<h2>Run Settings</h2>{_df_to_html(settings_table)}
+<p><a href="../resolved_config.json">Resolved configuration</a></p>
+<p>{html.escape(interpretation)}</p>
 <h2>Metric Availability &amp; Documentation</h2>{_df_to_html(spec_rows, 50)}
 <h2>Distributions &amp; Robustness</h2>{_df_to_html(dist_df, 50)}
 <h2>Outliers &amp; Disagreements</h2>{_df_to_html(outliers_df, 15)}
@@ -146,6 +169,7 @@ h1,h2,h3,h4{{color:#f8fafc;}}
 <h2>Perturbation Sensitivity</h2>{_df_to_html(sens_df, 60)}
 <h2>View Separability</h2>{_df_to_html(sep_df, 40)}
 <h2>Optimization Benchmark ({html.escape(str(opt_res.get('status')))})</h2>{_df_to_html(opt_summary, 30)}
+{_df_to_html(opt_statuses)}
 <h2>Analytical Plots</h2>{plot_html}
 <h2>Visual Comparison Cards</h2>{card_html}
 </body></html>"""
@@ -168,22 +192,24 @@ def write_cross_dataset_report(
 
     best_rows = []
     if not cross_sep_df.empty:
-        for ds, grp in cross_sep_df.groupby("dataset"):
+        for (ds, rule), grp in cross_sep_df.groupby(["dataset", "label_rule"]):
             top = grp.dropna(subset=["roc_auc"]).sort_values("roc_auc", ascending=False).head(3)
             for _, r in top.iterrows():
-                best_rows.append({"dataset": ds, "criterion": "separability_roc_auc", "metric": r["metric"], "score": r["roc_auc"]})
+                best_rows.append({"dataset": ds, "criterion": f"separability_roc_auc ({rule})", "metric": r["metric"], "score": r["roc_auc"]})
     if not cross_rank_df.empty:
-        ref = cross_rank_df["reference"].iloc[0]
-        for ds, grp in cross_rank_df[cross_rank_df["reference"] == ref].groupby("dataset"):
+        for (ds, ref), grp in cross_rank_df.groupby(["dataset", "reference"]):
             top = grp.dropna(subset=["spearman_rho"]).sort_values("spearman_rho", ascending=False).head(3)
             for _, r in top.iterrows():
                 best_rows.append({"dataset": ds, "criterion": f"rank_{ref}", "metric": r["metric"], "score": r["spearman_rho"]})
     best_df = pd.DataFrame(best_rows)
+    reports = [ds["dataset"] for ds in dataset_statuses if ds["status"] in {"ok", "partial"}]
 
     sections = [
         "# Cross-Dataset Camera Similarity Comparison",
         "## Dataset Execution & Availability Status",
         _df_to_markdown(status_df, 20),
+        "## Dataset Reports",
+        "\n".join(f"- [{name}]({name}/report.md)" for name in reports) or "_No dataset reports were generated._",
         "## Top Performing Metrics per Dataset",
         _df_to_markdown(best_df, 40),
         "## Separability Comparison Across Datasets",
@@ -212,6 +238,7 @@ def write_cross_dataset_report(
 .table th,.table td{{border:1px solid #334155;padding:6px 8px;text-align:left;}}</style></head>
 <body><h1>Cross-Dataset Camera Similarity Comparison</h1>
 <h2>Dataset Status</h2>{_df_to_html(status_df, 20)}
+<h2>Dataset Reports</h2><ul>{''.join(f'<li><a href="{html.escape(name)}/report.html">{html.escape(name)}</a></li>' for name in reports)}</ul>
 <h2>Top Performing Metrics</h2>{_df_to_html(best_df, 40)}
 <h2>Separability Across Datasets</h2>{_df_to_html(cross_sep_df, 60)}
 <h2>Ranking Agreement Across Datasets</h2>{_df_to_html(cross_rank_df, 80)}

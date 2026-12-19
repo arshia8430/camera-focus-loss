@@ -113,6 +113,22 @@ class DiceMetric(_RegionMetricBase):
         return float(instance_overlap(cand, tgt)["instance_dice"])
 
 
+@register_metric("Micro-IoU", aliases=["InstanceMicroIoU"])
+class MicroIoUMetric(_RegionMetricBase):
+    spec = MetricSpec(
+        name="Micro-IoU",
+        category="region",
+        higher_is_better=True,
+        required_inputs=("masks",),
+        supports_optimization=False,
+        assumptions="Pixel-count-weighted instance IoU with shared positive object IDs.",
+        limitations="Large visible objects contribute more than small ones.",
+    )
+
+    def _score_pair(self, cand: np.ndarray, tgt: np.ndarray) -> float:
+        return float(instance_overlap(cand, tgt)["instance_micro_iou"])
+
+
 @register_metric("Boundary F-score", aliases=["BoundaryFScore", "BF", "BoundaryF1"])
 class BoundaryFScoreMetric(_RegionMetricBase):
     spec = MetricSpec(

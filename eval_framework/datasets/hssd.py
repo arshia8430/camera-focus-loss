@@ -6,15 +6,29 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 
 from eval_framework.datasets.base import BaseDatasetAdapter, DatasetCapabilities, SceneHandle
+from eval_framework.datasets.mesh_views import mesh_source_identity, render_soft_rgb, resize_view_tensor
 from eval_framework.registry import register_dataset
 
 
 class HSSDSceneHandle(SceneHandle):
     """Wraps an HSSD `scene.py` scene dictionary with the unified SceneHandle API."""
 
-    def __init__(self, scene_id: Any, sc: Dict[str, Any], capabilities: DatasetCapabilities) -> None:
-        super().__init__(dataset_name="hssd", scene_id=scene_id, capabilities=capabilities, unit=float(sc["unit"]))
-        self.sc = sc
+    def __init__(self, scene_id: Any, capabilities: DatasetCapabilities, image_size: int = 224) -> None:
+        super().__init__(dataset_name="hssd", scene_id=scene_id, capabilities=capabilities)
+        self.image_size = image_size
+
+    @property
+    def sc(self):
+        from scene import make_scene
+
+        sc = make_scene(int(self.scene_id))
+        self.unit = float(sc["unit"])
+        return sc
+
+    def cache_identity(self):
+        from scene import CAM_MODE, __file__ as source
+
+        return super().cache_identity(), self.sc["hssd_id"], CAM_MODE, mesh_source_identity(source)
 
     def points_3d(self, max_points: int = 512):
         return self.sc["pts"][:max_points]
@@ -22,12 +36,22 @@ class HSSDSceneHandle(SceneHandle):
     def sample_gt(self, rng: np.random.Generator) -> Dict[str, Any]:
         from scene import sample_gt
 
-        return sample_gt(rng, self.sc)
+        sc = self.sc
+        for _ in range(100):
+            cam = sample_gt(rng, sc)
+            if self.cam_valid(cam).all():
+                return cam
+        raise ValueError(f"No valid target camera for HSSD scene {self.scene_id}")
 
     def sample_random_cams(self, rng: np.random.Generator, n: int, gt: Dict[str, Any]):
         from scene import sample_random_cams
 
         return sample_random_cams(rng, n, gt, self.sc)
+
+    def sample_scaled_cams(self, rng: np.random.Generator, scales: np.ndarray, gt: Dict[str, Any]) -> Dict[str, Any]:
+        from scene import sample_random_cams
+
+        return sample_random_cams(rng, len(scales), gt, self.sc, scales=scales)[0]
 
     def cam_valid(self, cam: Dict[str, Any]) -> np.ndarray:
         import torch
@@ -40,27 +64,47 @@ class HSSDSceneHandle(SceneHandle):
         from scene import render_batch
 
         rgb, _ = render_batch(self.sc["mesh"], cam)
+        rgb = resize_view_tensor(rgb, self.image_size, "bilinear")
         return rgb.permute(0, 2, 3, 1).mul(255.0).round().clamp(0, 255).byte().cpu().numpy()
 
-    def render_depth(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
+    def render_optimization_rgb(self, cam):
+        from scene import renderer, to_p3d
+
+        return render_soft_rgb(self.sc["mesh"], cam, self.image_size, to_p3d, renderer)
+
+    def _render_geometry(self, cam, field):
         import torch
+        from pytorch3d.structures import Meshes
         from scene import _safe_bs, renderer, to_p3d
         from utils import idx_cams, n_cams
 
-        mesh = self.sc["mesh"]
-        bs = _safe_bs(mesh, 16)
-        depths = []
+        sc = self.sc
+        mesh = sc["mesh"]
+        geom = Meshes([mesh.verts_packed()], [mesh.faces_packed()])
+        labels = sc["face_instances"]
+        bs = _safe_bs(geom, 16, textured=False)
+        views = []
         with torch.no_grad():
             for i in range(0, n_cams(cam), bs):
                 batch = idx_cams(cam, slice(i, i + bs))
-                z = renderer.rasterizer(mesh.extend(n_cams(batch)), cameras=to_p3d(batch)).zbuf[..., 0]
-                depths.append(z / self.unit)
-        return torch.cat(depths, dim=0).cpu().numpy().astype(np.float32)
+                fragments = renderer.rasterizer(geom.extend(n_cams(batch)), cameras=to_p3d(batch))
+                if field == "depth":
+                    views.append(fragments.zbuf[..., 0] / self.unit)
+                else:
+                    face = fragments.pix_to_face[..., 0]
+                    views.append(torch.where(face >= 0, labels[face.clamp_min(0) % len(labels)], 0))
+        return resize_view_tensor(torch.cat(views)[:, None], self.image_size, "nearest-exact")[:, 0].cpu().numpy()
+
+    def render_depth(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
+        return self._render_geometry(cam, "depth")
+
+    def render_masks(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
+        return self._render_geometry(cam, "masks")
 
 
 @register_dataset("hssd", aliases=["hssd-hab"])
 class HSSDDatasetAdapter(BaseDatasetAdapter):
-    """HSSD indoor houses (`scene.py`) with RGB, depth, and 3D points (no instance masks yet)."""
+    """HSSD indoor houses with RGB, depth, surface points and stable object instance IDs."""
 
     name = "hssd"
     description = "HSSD-hab indoor house meshes rendered via PyTorch3D."
@@ -82,15 +126,13 @@ class HSSDDatasetAdapter(BaseDatasetAdapter):
         return DatasetCapabilities(
             rgb=True,
             depth=True,
-            instance_masks=False,
+            instance_masks=True,
             points_3d=True,
             camera_params=True,
             live_render=True,
             optimization=True,
+            differentiable_rgb=True,
         )
 
     def load_scene(self, scene_id: Any) -> SceneHandle:
-        from scene import make_scene
-
-        sc = make_scene(int(scene_id))
-        return HSSDSceneHandle(scene_id=int(scene_id), sc=sc, capabilities=self.capabilities())
+        return HSSDSceneHandle(scene_id=int(scene_id), capabilities=self.capabilities(), image_size=self.image_size)

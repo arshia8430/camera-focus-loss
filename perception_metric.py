@@ -10,7 +10,7 @@ PE_CHECKPOINT = "PE-Core-B16-224"
 
 
 class PerceptionEncoder:
-    def __init__(self, device):
+    def __init__(self, device, checkpoint=PE_CHECKPOINT):
         try:
             from core.vision_encoder.pe import CLIP
             from core.vision_encoder.transforms import get_image_transform
@@ -20,7 +20,7 @@ class PerceptionEncoder:
             raise ModuleNotFoundError("Install Meta's perception_models package to enable PE scoring") from exc
 
         self.device = torch.device(device)
-        self.model = CLIP.from_config(PE_CHECKPOINT, pretrained=True).to(self.device).eval()
+        self.model = CLIP.from_config(checkpoint, pretrained=True).to(self.device).eval()
         self.preprocess = get_image_transform(self.model.image_size)
 
     @torch.inference_mode()

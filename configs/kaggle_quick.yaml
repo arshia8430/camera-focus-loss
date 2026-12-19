@@ -14,10 +14,10 @@ dataset_options:
     perturbation_scales: [0.2, 0.6, 1.0]
 
 metrics:
-  geometric: [Hard, Soft, SoftGrid, SE3-geo, Dir-only]
+  geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only]
   image: [MSE, PSNR, SSIM, MS-SSIM]
   perceptual: [LPIPS, DINOv2, CLIP]
-  region: [IoU, Dice, Boundary F-score]
+  region: [IoU, Dice, Micro-IoU, Boundary F-score]
 
 evaluation:
   max_samples: 12
@@ -34,7 +34,8 @@ evaluation:
 
 optimization:
   enabled: true
-  metrics: [Hard, Soft, SoftGrid, P-MSE]
+  metrics: [Hard, Soft, SoftGrid, P-MSE, MSE]
+  allow_differentiable_image: true
   max_samples: 4
   steps: 50
   lr: 0.05

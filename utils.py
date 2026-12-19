@@ -8,10 +8,32 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn.functional as F
-from pytorch3d.transforms import matrix_to_quaternion
 from scipy import stats
 
 from config import IMG, dev, set_results_dir
+
+
+try:
+    from pytorch3d.transforms import matrix_to_quaternion
+except ModuleNotFoundError as exc:
+    if exc.name != "pytorch3d":
+        raise
+
+    def matrix_to_quaternion(R):
+        """Recover a unit wxyz quaternion using its largest component for stability."""
+        a, b, c = R[..., 0, :].unbind(-1)
+        d, e, f = R[..., 1, :].unbind(-1)
+        g, h, i = R[..., 2, :].unbind(-1)
+        squared = torch.stack([1 + a + e + i, 1 + a - e - i, 1 - a + e - i, 1 - a - e + i], -1)
+        rows = torch.stack([
+            torch.stack([squared[..., 0], h - f, c - g, d - b], -1),
+            torch.stack([h - f, squared[..., 1], b + d, c + g], -1),
+            torch.stack([c - g, b + d, squared[..., 2], f + h], -1),
+            torch.stack([d - b, c + g, f + h, squared[..., 3]], -1),
+        ], -2)
+        largest = squared.argmax(-1, keepdim=True)
+        chosen = rows.gather(-2, largest[..., None].expand(*largest.shape, 4)).squeeze(-2)
+        return F.normalize(chosen, dim=-1)
 
 
 # ======================================================================================

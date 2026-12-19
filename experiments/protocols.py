@@ -6,10 +6,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from eval_framework.cache import CacheManager, fingerprint_array_dict
-from eval_framework.config import EvalConfig
+from eval_framework.cache import CacheManager, fingerprint_array_dict, fingerprint_payload
+from eval_framework.config import DatasetOptions, EvalConfig
 from eval_framework.datasets.base import SceneHandle
 from eval_framework.metrics.base import MetricContext, MetricResult
+from instance_metrics import instance_overlap
 from experiments.perturbations import (
     build_pair_suite,
     build_sensitivity_suite,
@@ -24,63 +25,43 @@ def _render_and_cache_views(
     target_cam: Dict[str, Any],
     cand_cam: Dict[str, Any],
     cache: CacheManager,
-    tag: str,
     image_size: int,
+    *,
+    need_rgb: bool = True,
+    need_masks: bool = True,
 ) -> Dict[str, Optional[np.ndarray]]:
     """Render (or load cached) target & candidate RGBs and optional instance masks."""
-    t_np = cam_to_numpy(target_cam)
-    c_np = cam_to_numpy(cand_cam)
-    key = fingerprint_array_dict(
-        {
-            "t_K": t_np["K"],
-            "t_R": t_np["R"],
-            "t_t": t_np["t"],
-            "c_K": c_np["K"],
-            "c_R": c_np["R"],
-            "c_t": c_np["t"],
-            "img": np.asarray([image_size], dtype=np.int32),
-        }
-    )
-    ns = f"renders/{scene_handle.dataset_name}/scene_{scene_handle.scene_id}_{tag}"
-    cached = cache.load_npz(ns, key)
-    if cached is not None:
-        return {
-            "target_rgb": cached["target_rgb"],
-            "candidate_rgb": cached["candidate_rgb"],
-            "target_masks": cached["target_masks"] if "target_masks" in cached else None,
-            "candidate_masks": cached["candidate_masks"] if "candidate_masks" in cached else None,
-        }
+    ns = "renders/" + fingerprint_payload({
+        "version": 2, "dataset": scene_handle.dataset_name, "scene": scene_handle.scene_id,
+        "renderer": scene_handle.cache_identity(), "image_size": image_size,
+        "rgb": need_rgb, "masks": need_masks,
+    })
 
-    # Optimize target rendering when all target cameras in a batch are identical (e.g., pair suite).
-    same_target = (
-        np.allclose(t_np["K"], t_np["K"][:1])
-        and np.allclose(t_np["R"], t_np["R"][:1])
-        and np.allclose(t_np["t"], t_np["t"][:1])
-    )
-    if same_target and len(t_np["t"]) > 1:
-        single_t = {k: v[:1] for k, v in target_cam.items()}
-        t_rgb_one = scene_handle.render_rgb(single_t)
-        target_rgb = np.repeat(t_rgb_one, len(t_np["t"]), axis=0)
-        t_mask_one = scene_handle.render_masks(single_t)
-        target_masks = np.repeat(t_mask_one, len(t_np["t"]), axis=0) if t_mask_one is not None else None
-    else:
-        target_rgb = scene_handle.render_rgb(target_cam)
-        target_masks = scene_handle.render_masks(target_cam)
+    def render(cam):
+        parameters = cam_to_numpy(cam)
+        size = len(parameters["t"])
+        repeated = size > 1 and all(np.all(v == v[:1]) for v in parameters.values())
+        if repeated:
+            cam = {k: v[:1] for k, v in cam.items()}
+            parameters = {k: v[:1] for k, v in parameters.items()}
+        key = fingerprint_array_dict(parameters)
+        payload = cache.load_npz(ns, key)
+        if payload is None:
+            payload = {}
+            if need_rgb and scene_handle.capabilities.rgb:
+                payload["rgb"] = scene_handle.render_rgb(cam)
+            masks = scene_handle.render_masks(cam) if need_masks else None
+            if masks is not None:
+                payload["masks"] = masks
+            cache.save_npz(ns, key, payload)
+        if repeated:
+            payload = {k: np.repeat(v, size, axis=0) for k, v in payload.items()}
+        return payload
 
-    cand_rgb = scene_handle.render_rgb(cand_cam)
-    cand_masks = scene_handle.render_masks(cand_cam)
-
-    payload = {"target_rgb": target_rgb, "candidate_rgb": cand_rgb}
-    if target_masks is not None and cand_masks is not None:
-        payload["target_masks"] = target_masks
-        payload["candidate_masks"] = cand_masks
-    cache.save_npz(ns, key, payload)
-    return {
-        "target_rgb": target_rgb,
-        "candidate_rgb": cand_rgb,
-        "target_masks": target_masks,
-        "candidate_masks": cand_masks,
-    }
+    t, c = render(target_cam), render(cand_cam)
+    return {f"{role}_{modality}": views.get(modality)
+            for role, views in (("target", t), ("candidate", c))
+            for modality in ("rgb", "masks")}
 
 
 def evaluate_metric_suite(
@@ -103,7 +84,12 @@ def evaluate_metric_suite(
         if res.status == "unavailable" or res.values is None:
             values[metric.spec.name] = np.full(n, np.nan, dtype=np.float64)
         else:
-            values[metric.spec.name] = np.asarray(res.values, dtype=np.float64)
+            scores = np.asarray(res.values, dtype=np.float64)
+            if scores.shape != (n,):
+                raise ValueError(f"{metric.spec.name} returned shape {scores.shape}, expected {(n,)}")
+            values[metric.spec.name] = np.where(np.isfinite(scores), scores, np.nan)
+            if not np.isfinite(scores).all() and res.status == "ok":
+                statuses[metric.spec.name].update(status="partial", reason="Some pairs have undefined scores")
     return values, statuses
 
 
@@ -115,28 +101,29 @@ def run_paired_protocol(
     cache: CacheManager,
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, str]], Dict[Any, Dict[str, Any]]]:
     """Evaluate all metrics across sampled pairs for all scenes of one dataset."""
-    ds_opts = cfg.dataset_options[dataset_name]
+    ds_opts = cfg.dataset_options.get(dataset_name, DatasetOptions())
+    need_rgb = cfg.visualization.enabled or any("rgb" in metric.spec.required_inputs for metric in metrics)
+    need_masks = (cfg.visualization.enabled or cfg.evaluation.separability.enabled
+                  or any("masks" in metric.spec.required_inputs for metric in metrics))
     rows = []
     scene_bundles: Dict[Any, Dict[str, Any]] = {}
-    overall_statuses: Dict[str, Dict[str, str]] = {}
+    scene_statuses: Dict[str, List[Dict[str, str]]] = {}
 
     for idx, sc in enumerate(scene_handles):
-        rng = np.random.default_rng(cfg.seed + 1000 * (idx + 1) + abs(hash(str(sc.scene_id))) % 997)
-        suite = build_pair_suite(sc, rng, ds_opts.n_pairs_per_scene, ds_opts.perturbation_scales)
+        scene_seed = int(fingerprint_payload({"dataset": dataset_name, "scene": str(sc.scene_id), "protocol": "pairs"}), 16)
+        rng = np.random.default_rng(cfg.seed + scene_seed)
+        pair_limit = ds_opts.n_pairs_per_scene
         if cfg.evaluation.max_samples is not None:
-            so_far = sum(len(r) for r in rows)
-            rem = max(0, cfg.evaluation.max_samples - so_far)
-            if rem == 0:
+            base, extra = divmod(cfg.evaluation.max_samples, len(scene_handles))
+            pair_limit = min(pair_limit, base + int(idx < extra))
+            if pair_limit == 0:
                 break
-            if len(suite["scales"]) > rem:
-                suite = {
-                    k: (
-                        {ck: cv[:rem] for ck, cv in v.items()}
-                        if isinstance(v, dict)
-                        else (v[:rem] if v is not None else None)
-                    )
-                    for k, v in suite.items()
-                }
+        try:
+            suite = build_pair_suite(sc, rng, pair_limit, ds_opts.perturbation_scales)
+        except (ValueError, OSError) as exc:
+            scene_bundles[sc.scene_id] = {"error": str(exc)}
+            sc.release()
+            continue
 
         if "target_rgb" in suite and suite["target_rgb"] is not None:
             views = {
@@ -147,7 +134,8 @@ def run_paired_protocol(
             }
         else:
             views = _render_and_cache_views(
-                sc, suite["target_cam"], suite["candidate_cam"], cache, tag="pairs", image_size=cfg.image_size
+                sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
+                need_rgb=need_rgb, need_masks=need_masks,
             )
 
         pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
@@ -165,10 +153,21 @@ def run_paired_protocol(
             tag="pairs",
         )
         metric_vals, statuses = evaluate_metric_suite(metrics, ctx)
-        overall_statuses.update(statuses)
+        for name, status in statuses.items():
+            scene_statuses.setdefault(name, []).append(status)
 
         region_miou = metric_vals.get("IoU")
+        if cfg.evaluation.separability.enabled and region_miou is None and views["target_masks"] is not None:
+            region_miou = np.asarray([
+                instance_overlap(candidate, target)["instance_miou"]
+                for candidate, target in zip(views["candidate_masks"], views["target_masks"])
+            ])
         sep_labels, sep_rule = label_separability_pairs(pose_err, region_miou, cfg.evaluation.separability)
+        sep_rules = np.full(len(sep_labels), sep_rule, dtype=object)
+        if "reference_labels" in suite:
+            explicit = suite["reference_labels"] >= 0
+            sep_labels[explicit] = suite["reference_labels"][explicit]
+            sep_rules[explicit] = "reference_labels"
 
         n = len(pose_err["rot_deg"])
         df_scene = pd.DataFrame(
@@ -182,7 +181,7 @@ def run_paired_protocol(
                 "trans_m": pose_err["trans_m"],
                 "logf": pose_err["logf"],
                 "separability_label": sep_labels,
-                "separability_rule": [sep_rule] * n,
+                "separability_rule": sep_rules,
             }
         )
         for m_name, vals in metric_vals.items():
@@ -193,9 +192,17 @@ def run_paired_protocol(
             "suite": suite,
             "views": views,
             "df": df_scene,
+            "requested_pairs": pair_limit,
         }
+        sc.release()
 
     df_all = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    overall_statuses = {}
+    for name, entries in scene_statuses.items():
+        flags = {entry["status"] for entry in entries}
+        status = next(iter(flags)) if len(flags) == 1 else "partial"
+        reasons = sorted({entry["reason"] for entry in entries if entry["reason"] != "ok"})
+        overall_statuses[name] = {**entries[0], "status": status, "reason": " | ".join(reasons) or "ok"}
     return df_all, overall_statuses, scene_bundles
 
 
@@ -211,15 +218,28 @@ def run_sensitivity_protocol(
         return pd.DataFrame()
 
     rows = []
-    for idx, sc in enumerate(scene_handles):
+    need_rgb = any("rgb" in metric.spec.required_inputs for metric in metrics)
+    need_masks = any("masks" in metric.spec.required_inputs for metric in metrics)
+    skipped = {}
+    for sc in scene_handles:
         if not sc.capabilities.live_render:
+            skipped[str(sc.scene_id)] = "Scene has no live renderer"
             continue
-        rng = np.random.default_rng(cfg.seed + 5000 + idx)
-        suite = build_sensitivity_suite(sc, rng, cfg.evaluation.sensitivity)
+        scene_seed = int(fingerprint_payload({"dataset": dataset_name, "scene": str(sc.scene_id), "protocol": "sensitivity"}), 16)
+        rng = np.random.default_rng(cfg.seed + scene_seed)
+        try:
+            suite = build_sensitivity_suite(sc, rng, cfg.evaluation.sensitivity)
+        except ValueError as exc:
+            skipped[str(sc.scene_id)] = str(exc)
+            sc.release()
+            continue
         if suite is None:
+            skipped[str(sc.scene_id)] = "No valid sensitivity samples"
+            sc.release()
             continue
         views = _render_and_cache_views(
-            sc, suite["target_cam"], suite["candidate_cam"], cache, tag="sensitivity", image_size=cfg.image_size
+            sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
+            need_rgb=need_rgb, need_masks=need_masks,
         )
         pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
         ctx = MetricContext(
@@ -245,5 +265,8 @@ def run_sensitivity_protocol(
         for m_name, vals in metric_vals.items():
             df_s[m_name] = vals
         rows.append(df_s)
+        sc.release()
 
-    return pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    result = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+    result.attrs["skipped_scenes"] = skipped
+    return result

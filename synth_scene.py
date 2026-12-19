@@ -513,10 +513,10 @@ def cam_valid(cam: Dict[str, torch.Tensor], sc: Dict, clear: float = EYE_CLEAR) 
     return ok & torch.as_tensor(far & ~inside.any(1), device=ok.device)
 
 
-def sample_random_cams(rng: np.random.Generator, n: int, gt: Dict[str, torch.Tensor], sc: Dict):
+def sample_random_cams(rng: np.random.Generator, n: int, gt: Dict[str, torch.Tensor], sc: Dict, scales=None):
     """Sample `n` perturbed cameras with perturbation scale s ~ U(0,1)."""
     f0 = float(gt["K"][0, 0, 0])
-    s = rng.uniform(0.0, 1.0, size=n)
+    s = rng.uniform(0.0, 1.0, size=n) if scales is None else np.asarray(scales)
     cands = sc["cands"]
     unit = float(sc["unit"])
     eye0 = gt["t"][0].cpu().numpy()

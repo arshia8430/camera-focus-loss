@@ -31,8 +31,8 @@ def _format_column_caption(row: Dict[str, Any], metric_names: Sequence[str], is_
     ]
     if "pose_success" in row and np.isfinite(row["pose_success"]):
         lines[-1] += f" | OK: {int(round(float(row['pose_success'])))}"
-    for m in metric_names[:8]:
-        if m in row:
+    for m in metric_names:
+        if m in row and _fmt_val(row[m]) != "N/A":
             lines.append(f"{m}: {_fmt_val(row.get(m), '.3f')}")
     return lines
 
@@ -145,8 +145,8 @@ def render_pair_cards(
         scene_id, local_idx, row_s, views = meta_rows[global_idx]
         row = row_s.to_dict()
         uid = str(row.get("sample_uid", f"{dataset_name}_{scene_id}_{local_idx:03d}"))
-        t_rgb = views["target_rgb"][local_idx]
-        c_rgb = views["candidate_rgb"][local_idx]
+        t_rgb = views["target_rgb"][local_idx] if views["target_rgb"] is not None else None
+        c_rgb = views["candidate_rgb"][local_idx] if views["candidate_rgb"] is not None else None
         t_mask = views["target_masks"][local_idx] if views.get("target_masks") is not None else None
         c_mask = views["candidate_masks"][local_idx] if views.get("candidate_masks") is not None else None
         cols = [
@@ -174,7 +174,7 @@ def render_optimization_cards(
     if not visual_records or num_samples <= 0:
         return []
 
-    items = list(visual_records.values())
+    items = [rec for rec in visual_records.values() if rec["optimized"]]
     # Sort by initial rotation error so selection spans easy, median, and hard starts.
     items.sort(key=lambda rec: float(rec["initial_row"].get("rot_deg", 0.0)))
     if len(items) > num_samples:

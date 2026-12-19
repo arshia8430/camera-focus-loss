@@ -7,10 +7,24 @@ import time
 import numpy as np
 import pandas as pd
 import torch
-from pytorch3d.transforms import axis_angle_to_matrix
 
 from config import (LOGF_T, ROT_T, T_SCALE, T_STEPS, TRANS_FRAC, cache_dir, dev)
-from utils import make_K, n_cams, pose_errors
+from utils import pose_errors
+
+try:
+    from pytorch3d.transforms import axis_angle_to_matrix
+except ModuleNotFoundError as exc:
+    if exc.name != "pytorch3d":
+        raise
+
+    def axis_angle_to_matrix(w):
+        """Rodrigues rotation with a finite derivative at a zero update."""
+        x, y, z = w.unbind(-1)
+        zero = torch.zeros_like(x)
+        cross = torch.stack([zero, -z, y, z, zero, -x, -y, x, zero], -1).reshape(-1, 3, 3)
+        angle = w.norm(dim=-1)[:, None, None]
+        identity = torch.eye(3, dtype=w.dtype, device=w.device)
+        return identity + torch.sinc(angle / torch.pi) * cross + 0.5 * torch.sinc(angle / (2 * torch.pi)).square() * (cross @ cross)
 
 # Losses that are always compared in the final experiments (the three "best ours" entries are picked by tuning).
 FIXED_CHOSEN = ["Dir-only", "P-MSE", "PoseNet(b=10)", "PoseNet(b=100)", "SE3-geo", "Ray-Plucker", "DenseRay",
@@ -42,7 +56,7 @@ def load_split(scenes):
 # ======================================================================================
 # Optimisation
 # ======================================================================================
-def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50):
+def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None):
     """Optimise every camera of D independently (Adam + cosine LR) to match its GT camera under loss `fn`.
 
     Parameters per camera: translation offset dt (scaled by T_SCALE), rotation increment w (axis-angle) and log-focal lf.
@@ -50,17 +64,21 @@ def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50):
     when all components are < 1. If `snaps` is a list, the camera batch is appended to it every `snap_every` steps.
     """
     cam0, gt = D["cams"], D["gt"]
-    B = n_cams(cam0)
-    f0 = cam0["K"][:, 0, 0]
-    dt = torch.zeros(B, 3, device=dev, requires_grad=True)
-    w = torch.zeros(B, 3, device=dev, requires_grad=True)
-    lf = torch.zeros(B, device=dev, requires_grad=True)
+    if steps < 1:
+        raise ValueError("Optimization requires at least one step")
+    K0 = cam0["K"]
+    dt = torch.zeros_like(cam0["t"], requires_grad=True)
+    w = torch.zeros_like(dt, requires_grad=True)
+    lf = torch.zeros_like(K0[:, 0, 0], requires_grad=True)
     opt = torch.optim.Adam([dt, w, lf], lr=lr, eps=1e-12)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.01)
     rec = []
     for it in range(steps + 1):
-        c = dict(K=make_K(f0 * torch.exp(lf)), R=cam0["R"] @ axis_angle_to_matrix(w), t=cam0["t"] + T_SCALE * dt)
-        if snaps is not None and it % snap_every == 0:
+        K = K0.clone()
+        K[:, 0, 0] = K0[:, 0, 0] * lf.exp()
+        K[:, 1, 1] = K0[:, 1, 1] * lf.exp()
+        c = dict(K=K, R=cam0["R"] @ axis_angle_to_matrix(w), t=cam0["t"] + T_SCALE * dt)
+        if snaps is not None and (it in snap_steps if snap_steps is not None else it % snap_every == 0):
             snaps.append({k: v.detach().clone() for k, v in c.items()})
         with torch.no_grad():
             e = pose_errors(c, gt)
@@ -85,7 +103,7 @@ def metrics_from_record(Rc):
     comp = Rc.max(1).values
     succ = comp < 1
     T = comp.shape[0] - 1
-    full = torch.full((comp.shape[1],), float(T), device=dev)
+    full = torch.full_like(comp[0], float(T))
     hit = torch.where(succ.any(0), succ.float().argmax(0).float(), full)
     bad = ~succ
     last_bad = (T - bad.flip(0).float().argmax(0)).float()

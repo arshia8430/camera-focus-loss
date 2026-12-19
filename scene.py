@@ -332,8 +332,7 @@ def _pack(tiles, prio, size, pad=4):
 
 
 def _assemble(data, textured=True):
-    """Stage + all object instances -> one Meshes with a single packed texture atlas (un-normalised).
-    textured=False: plain geometry Meshes([V],[F]) without textures / atlas."""
+    """Return one unnormalised mesh and one instance ID per packed face."""
     scene = data["scene"]
     assets, tiles, prio, color_tid = {}, [], [], {}
 
@@ -393,8 +392,8 @@ def _assemble(data, textured=True):
             Vv = 1.0 - (y + (1.0 - v) * h) / TEX_SIZE
             p["uvp"] = torch.from_numpy(np.stack([U, Vv], 1).astype(np.float32)).to(dev)
 
-    Vs, Fs, UVs, off = [], [], [], 0
-    for key, R, t, s in inst:
+    Vs, Fs, UVs, labels, off = [], [], [], [], 0
+    for instance_id, (key, R, t, s) in enumerate(inst):
         Rt = torch.from_numpy(R.astype(np.float32)).to(dev)
         tt = torch.from_numpy(t.astype(np.float32)).to(dev)
         st = torch.from_numpy(s.astype(np.float32)).to(dev)
@@ -403,6 +402,7 @@ def _assemble(data, textured=True):
             Vs.append((p["V"] * st) @ Rt.T + tt)
             F = p["F"] + off
             Fs.append(F[:, [0, 2, 1]] if flip else F)
+            labels.append(torch.full((len(F),), instance_id, dtype=torch.int32, device=dev))
             if textured:
                 UVs.append(p["uvp"])
             off += len(p["V"])
@@ -411,7 +411,7 @@ def _assemble(data, textured=True):
         print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces (geometry only)")
         del assets, Vs, Fs
         torch.cuda.empty_cache()
-        return Meshes([V], [F])
+        return Meshes([V], [F]), torch.cat(labels)
     UV = torch.cat(UVs)
     print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces, "
           f"{len(tiles)} textures -> {TEX_SIZE}x{TEX_SIZE} atlas")
@@ -419,7 +419,7 @@ def _assemble(data, textured=True):
     mesh = Meshes([V], [F], textures=TexturesUV(maps=maps, faces_uvs=[F], verts_uvs=[UV]))
     del assets, Vs, Fs, UVs  # per-part tensors are no longer needed
     torch.cuda.empty_cache()
-    return mesh
+    return mesh, torch.cat(labels)
 
 
 def _wxyz_to_xyzw(q):  # Habitat json stores quaternions as [w, x, y, z]
@@ -460,7 +460,7 @@ def make_scene(seed, textured=True):
     textured=False: geometry-only mesh (no texture decoding); unit, cands and pts are identical to the textured scene."""
     ids = _scene_ids()
     sid = ids[seed % len(ids)]
-    mesh = _assemble(_fetch_scene(sid), textured)
+    mesh, face_instances = _assemble(_fetch_scene(sid), textured)
 
     torch.manual_seed(seed)
     P, Nn = sample_points_from_meshes(mesh, 300000, return_normals=True)
@@ -479,7 +479,7 @@ def make_scene(seed, textured=True):
     print(f"[hssd] scene {sid} ready: radius {rad:.1f} m -> {NORM_RAD}, "
           f"{0 if cands is None else len(cands)} interior camera positions")
     return dict(mesh=mesh, center=torch.zeros(3, dtype=torch.float32, device=dev), rad=NORM_RAD, pts=Pn[:2048],
-                unit=k, cands=cands)  # unit = scene units per metre; cands = valid eye positions (interior mode)
+                unit=k, cands=cands, face_instances=face_instances, hssd_id=sid)
 
 
 # ======================================================================================
@@ -555,10 +555,10 @@ def sample_gt(g, sc):
     return dict(K=make_K(to_tensor([f])), R=R, t=to_tensor(eye)[None])
 
 
-def sample_random_cams(g, n, gt, sc):
+def sample_random_cams(g, n, gt, sc, scales=None):
     """`n` cameras whose distance from the GT camera grows with s ~ U(0,1) (viewpoint, distance, target, roll, focal)."""
     f0 = float(gt["K"][0, 0, 0])
-    s = g.uniform(0, 1, n)
+    s = g.uniform(0, 1, n) if scales is None else np.asarray(scales)
     if CAM_MODE == "interior":
         c = sc["cands"]
         unit = sc["unit"]

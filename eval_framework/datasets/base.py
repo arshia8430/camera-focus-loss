@@ -18,6 +18,7 @@ class DatasetCapabilities:
     camera_params: bool = True
     live_render: bool = False
     optimization: bool = False
+    differentiable_rgb: bool = False
 
     def unsupported_reasons(self) -> Dict[str, str]:
         reasons = {}
@@ -54,12 +55,29 @@ class SceneHandle:
     def sample_random_cams(self, rng: np.random.Generator, n: int, gt: Dict[str, Any]) -> Tuple[Dict[str, Any], np.ndarray]:
         raise NotImplementedError
 
+    def sample_scaled_cams(self, rng: np.random.Generator, scales: np.ndarray, gt: Dict[str, Any]) -> Dict[str, Any]:
+        """Generate one candidate at each requested proposal scale."""
+        from experiments.perturbations import sample_scaled_cameras
+
+        return sample_scaled_cameras(gt, rng, scales, self.unit)
+
     def cam_valid(self, cam: Dict[str, Any]) -> np.ndarray:
         raise NotImplementedError
 
     def render_rgb(self, cam: Dict[str, Any]) -> np.ndarray:
         """Return uint8 RGB images of shape (B, H, W, 3)."""
         raise NotImplementedError
+
+    def render_optimization_rgb(self, cam: Dict[str, Any]):
+        """Return differentiable RGB in [0, 1], shaped (B, 3, H, W)."""
+        raise NotImplementedError
+
+    def cache_identity(self) -> Any:
+        """Override when renderer or scene data can vary for the same scene ID."""
+        return type(self).__module__, type(self).__qualname__, self.unit
+
+    def release(self) -> None:
+        """Release optional heavyweight scene data between protocol stages."""
 
     def render_masks(self, cam: Dict[str, Any]) -> Optional[np.ndarray]:
         """Return int32 instance masks of shape (B, H, W), or None if unsupported."""

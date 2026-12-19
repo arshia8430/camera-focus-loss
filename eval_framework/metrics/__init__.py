@@ -15,7 +15,7 @@ from eval_framework.metrics.perceptual import (
     PerceptionEncoderMetric,
     SigLIP2Metric,
 )
-from eval_framework.metrics.region import BoundaryFScoreMetric, DiceMetric, IoUMetric
+from eval_framework.metrics.region import BoundaryFScoreMetric, DiceMetric, IoUMetric, MicroIoUMetric
 from eval_framework.registry import METRIC_REGISTRY
 
 
@@ -25,20 +25,22 @@ def build_selected_metrics(cfg: EvalConfig) -> List[BaseMetric]:
     seen = set()
     ckpts = cfg.metrics.checkpoints
 
-    def add_metric(metric: BaseMetric) -> None:
+    def add_metric(metric: BaseMetric, category: str) -> None:
+        if metric.spec.category != category:
+            raise ValueError(f"{metric.spec.name} belongs to {metric.spec.category}, not {category}")
         if metric.spec.name not in seen:
             seen.add(metric.spec.name)
             selected.append(metric)
 
     for name in cfg.metrics.geometric:
         if METRIC_REGISTRY.has(name):
-            add_metric(METRIC_REGISTRY.get(name)())
+            add_metric(METRIC_REGISTRY.get(name)(), "geometric")
         else:
             # Allow any arbitrary `losses.LOSSES` key such as Soft(zf=2,s=8).
-            add_metric(GeometricLossMetric(display_name=name, loss_key=resolve_loss_key(name)))
+            add_metric(GeometricLossMetric(display_name=name, loss_key=resolve_loss_key(name)), "geometric")
 
     for name in cfg.metrics.image:
-        add_metric(METRIC_REGISTRY.get(name)())
+        add_metric(METRIC_REGISTRY.get(name)(), "image")
 
     ckpt_map = {
         "LPIPS": ckpts.lpips_net,
@@ -51,15 +53,15 @@ def build_selected_metrics(cfg: EvalConfig) -> List[BaseMetric]:
     for name in cfg.metrics.perceptual:
         canonical = METRIC_REGISTRY.resolve_name(name)
         cls = METRIC_REGISTRY.get(canonical)
-        add_metric(cls(checkpoint=ckpt_map.get(canonical)))
+        add_metric(cls(checkpoint=ckpt_map.get(canonical)), "perceptual")
 
     for name in cfg.metrics.region:
         canonical = METRIC_REGISTRY.resolve_name(name)
         cls = METRIC_REGISTRY.get(canonical)
         if canonical == "Boundary F-score":
-            add_metric(cls(tolerance_px=cfg.metrics.boundary_tolerance_px))
+            add_metric(cls(tolerance_px=cfg.metrics.boundary_tolerance_px), "region")
         else:
-            add_metric(cls())
+            add_metric(cls(), "region")
 
     return selected
 
@@ -80,5 +82,6 @@ __all__ = [
     "PerceptionEncoderMetric",
     "IoUMetric",
     "DiceMetric",
+    "MicroIoUMetric",
     "BoundaryFScoreMetric",
 ]

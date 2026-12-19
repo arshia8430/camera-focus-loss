@@ -80,20 +80,24 @@ def compute_ranking_table(
     df: pd.DataFrame,
     metric_specs: Dict[str, object],
     top_k: int = 10,
+    reference_pose_metric: str = "SE3-geo",
 ) -> pd.DataFrame:
     """Rank every metric against standard pose and view-overlap references (per-scene averaged)."""
     oriented = _oriented_series(df, metric_specs)
-    references: List[Tuple[str, np.ndarray]] = []
+    references: List[Tuple[str, str, np.ndarray]] = []
     if "-rot_deg" in oriented:
-        references.append(("Pose (-rot_deg)", oriented["-rot_deg"]))
+        references.append(("Pose (-rot_deg)", "-rot_deg", oriented["-rot_deg"]))
     if "-trans_m" in oriented:
-        references.append(("Pose (-trans_m)", oriented["-trans_m"]))
-    if "SE3-geo" in oriented:
-        references.append(("Pose (-SE3-geo)", oriented["SE3-geo"]))
+        references.append(("Pose (-trans_m)", "-trans_m", oriented["-trans_m"]))
+    if "-logf" in oriented:
+        references.append(("Pose (-logf)", "-logf", oriented["-logf"]))
+    if reference_pose_metric in oriented:
+        direction = "" if metric_specs[reference_pose_metric].higher_is_better else "-"
+        references.append((f"Pose ({direction}{reference_pose_metric})", reference_pose_metric, oriented[reference_pose_metric]))
     if "IoU" in oriented:
-        references.append(("Region (IoU)", oriented["IoU"]))
+        references.append(("Region (IoU)", "IoU", oriented["IoU"]))
     if "DINOv2" in oriented:
-        references.append(("Perceptual (DINOv2)", oriented["DINOv2"]))
+        references.append(("Perceptual (DINOv2)", "DINOv2", oriented["DINOv2"]))
 
     rows = []
     scenes = df["scene"].unique().tolist() if "scene" in df.columns else [None]
@@ -101,7 +105,9 @@ def compute_ranking_table(
         if m_name not in oriented:
             continue
         score = oriented[m_name]
-        for ref_name, ref_vals in references:
+        for ref_name, ref_metric, ref_vals in references:
+            if m_name == ref_metric:
+                continue
             scene_metrics = []
             for sc in scenes:
                 mask = (df["scene"] == sc).to_numpy() if sc is not None else np.ones(len(df), dtype=bool)
@@ -122,6 +128,7 @@ def compute_ranking_table(
                     "kendall_tau": float(tau_m),
                     f"ndcg@{top_k}": float(ndcg_m),
                     f"top{top_k}_overlap": float(ov_m),
+                    "n_scenes": len(scene_metrics),
                 }
             )
     return pd.DataFrame(rows)

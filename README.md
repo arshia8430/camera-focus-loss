@@ -30,6 +30,15 @@ python run_benchmark.py --config configs/multi_dataset.yaml --intergs-root /path
 
 Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, analyses, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
 
+| Configuration | Purpose | Evaluation scenes | Pair budget | Optimization |
+| --- | --- | --- | --- | --- |
+| `kaggle_quick.yaml` | Fast GPU smoke test | 2 synthetic | 12 | 5 objectives, 4 starts, 80 steps |
+| `kaggle_all_metrics.yaml` | Check all 24 registered metrics | 2 synthetic | 12 | 14 objectives, 2 starts, 20 steps |
+| `default.yaml` | Full synthetic experiment | 10 synthetic | 480 | 6 objectives, 20 starts, 300 steps |
+| `multi_dataset.yaml` | Cross-dataset experiment | 3 synthetic, 3 HSSD, configured InteriorGS scenes | 90 synthetic, 72 HSSD, up to 24 per InteriorGS scene | 6 objectives, up to 9 starts per dataset, 300 steps |
+
+Pair budgets are upper bounds for the primary pair evaluation. Separability, sensitivity and learning-rate tuning sample additional cameras. The full configurations tune on disjoint scenes. For InteriorGS, configure the dataset root and tuning scenes before a live experiment.
+
 [Run on Kaggle from VS Code](run_kaggle.ipynb) by connecting the notebook to Kaggle's Jupyter server. The notebook fetches a Git branch or commit and displays output from `run_benchmark.py`. After editing the source locally, publish the desired Git ref or sync the edited files into the remote checkout. See the [benchmark protocol and dataset formats](documents/EXPERIMENTS.md#configurable-benchmark) for setup and interpretation.
 
 The final Kaggle cell creates a downloadable ZIP and embeds numerical outputs in the saved notebook. After saving the notebook in VS Code, extract the numerical results with `python scripts/extract_kaggle_results.py run_kaggle.ipynb results/kaggle_run`.

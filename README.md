@@ -18,3 +18,15 @@ python exp8.py --quick --out results_exp8_quick
 The wrapper runs the sanity checks and Experiments 1–5 on HSSD. The script named `exp6.py` writes Experiment 7 and uses the scene cache and tuning output from the first two experiments. Experiment 8 builds its own procedural rooms and has separate tuning and evaluation stages. Remove `--quick` and use a fresh output directory for its full benchmark.
 
 Use `--out DIR` or `FOCUS_RESULTS` to choose an output directory. The saved reports under `results/` include settings outside the current code grids. Use a fresh output directory to reproduce results with the current settings. [Experiment guide](documents/EXPERIMENTS.md)
+
+## Configurable camera similarity benchmark
+
+```bash
+python run_benchmark.py --config configs/kaggle_quick.yaml --out results/benchmark_smoke
+python run_benchmark.py --config configs/default.yaml --out results/benchmark_full
+python run_benchmark.py --config configs/multi_dataset.yaml --intergs-root /path/to/InteriorGS --out results/benchmark_multi
+```
+
+Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
+
+[Run on Kaggle from VS Code](run_kaggle.ipynb) by connecting the notebook to Kaggle's Jupyter server. The notebook fetches a Git branch or commit and displays output from `run_benchmark.py`. After editing the source locally, publish the desired Git ref or sync the edited files into the remote checkout. See the [benchmark protocol and dataset formats](documents/EXPERIMENTS.md#configurable-benchmark) for setup and interpretation.

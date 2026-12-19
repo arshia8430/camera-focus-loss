@@ -158,6 +158,9 @@ def plot_optimization_trajectories(
               ("logf", "Absolute log-focal error ↓"), ("pose_success", "Pose success ↑")]
     panels += [(name, f"{name} {'↑' if spec.higher_is_better else '↓'}")
                for name, spec in metric_specs.items() if name in sub and sub[name].notna().any()]
+    panels += [(name, title) for name, title in (("depth_alignment", "Depth alignment ↑"),
+                                                   ("surface_overlap", "Shared visible surface ↑"))
+               if name in sub and sub[name].notna().any()]
     cols = min(4, len(panels))
     rows = int(np.ceil(len(panels) / cols))
     fig, axes = plt.subplots(rows, cols, figsize=(4.2 * cols, 2.9 * rows), squeeze=False)
@@ -174,6 +177,29 @@ def plot_optimization_trajectories(
     fig.legend(handles, labels, fontsize=8, loc="lower center", ncols=min(5, len(labels)))
     fig.suptitle("Optimization Trajectories Across Evaluators", fontsize=12)
     fig.tight_layout(rect=(0, 0.06, 1, 1))
+    return _save(fig, out_path, dpi)
+
+
+def plot_optimization_objectives(trace: pd.DataFrame, out_path: Path, dpi: int = 150) -> str | None:
+    if trace.empty:
+        return None
+    groups = list(trace.groupby("optimizer", sort=False))
+    cols = min(3, len(groups))
+    rows = int(np.ceil(len(groups) / cols))
+    fig, axes = plt.subplots(rows, cols, figsize=(4.5 * cols, 3.2 * rows), squeeze=False)
+    for ax, (name, group) in zip(axes.flat, groups):
+        means = group.groupby("step")[["objective_loss", "acceptance_loss"]].mean()
+        ax.plot(means.index, means.objective_loss, label="Optimization objective")
+        if means.acceptance_loss.notna().any():
+            ax.plot(means.index, means.acceptance_loss, label="Hard-rendered objective")
+        ax.set_title(name)
+        ax.set_xlabel("Step")
+        ax.set_ylabel("Mean loss")
+        ax.legend(fontsize=8)
+        ax.grid(alpha=0.25)
+    for ax in axes.flat[len(groups):]:
+        ax.axis("off")
+    fig.tight_layout()
     return _save(fig, out_path, dpi)
 
 
@@ -209,6 +235,10 @@ def generate_dataset_plots(
         )
         if p:
             plots["optimization"] = p
+        p = plot_optimization_objectives(opt_res.get("objective_trace", pd.DataFrame()),
+                                         out_dir / "plots" / "optimization_objectives.png", dpi=dpi)
+        if p:
+            plots["optimization_objectives"] = p
     return plots
 
 

@@ -11,10 +11,10 @@ dataset_options:
   synth:
     scenes: [10, 11]
     n_pairs_per_scene: 8
-    perturbation_scales: [0.2, 0.6, 1.0]
+    perturbation_scales: [0.02, 0.08, 0.4, 1.0]
 
 metrics:
-  geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only]
+  geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
   image: [MSE, PSNR, SSIM, MS-SSIM]
   perceptual: [LPIPS, DINOv2, CLIP]
   region: [IoU, Dice, Micro-IoU, Boundary F-score]
@@ -31,15 +31,19 @@ evaluation:
     focal_ratios: [0.75, 1.25]
   separability:
     enabled: true
+    reference: auto
+    pairs_per_class_per_scene: 3
 
 optimization:
   enabled: true
   metrics: [Hard, Soft, SoftGrid, P-MSE, MSE]
   allow_differentiable_image: true
   max_samples: 4
-  steps: 50
+  steps: 80
   lr: 0.05
-  snap_every: 25
+  image_lr: 0.005
+  guard_image_objective: true
+  snap_every: 20
 
 visualization:
   enabled: true

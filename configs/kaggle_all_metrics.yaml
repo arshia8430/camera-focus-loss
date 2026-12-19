@@ -1,0 +1,29 @@
+# Verify the complete metric catalog and differentiable objectives on GPU.
+seed: 0
+image_size: 224
+output_dir: results/eval_all_metrics_smoke
+datasets: [synth]
+dataset_options:
+  synth:
+    scenes: [10, 11]
+    n_pairs_per_scene: 8
+    perturbation_scales: [0.02, 0.08, 0.4, 1.0]
+evaluation:
+  max_samples: 12
+  sensitivity:
+    n_anchors_per_scene: 1
+    trans_steps_m: [0.1, 0.5]
+    rot_steps_deg: [5, 35]
+    focal_ratios: [0.8, 1.2]
+  separability:
+    reference: depth_alignment
+    pairs_per_class_per_scene: 2
+optimization:
+  enabled: true
+  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error, MSE, PSNR, SSIM, MS-SSIM, LPIPS]
+  allow_differentiable_image: true
+  max_samples: 2
+  steps: 20
+  snap_every: 10
+visualization:
+  num_samples: 2

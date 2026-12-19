@@ -139,7 +139,8 @@ def project(cam, X):
 def pose_errors(cam, tgt):
     return dict(rot_deg=torch.rad2deg(so3_angle(cam["R"].transpose(1, 2) @ tgt["R"])),
                 trans=(cam["t"] - tgt["t"]).norm(dim=1),
-                logf=(torch.log(cam["K"][:, 0, 0]) - torch.log(tgt["K"][:, 0, 0])).abs())
+                logf=(torch.log(cam["K"][:, [0, 1], [0, 1]])
+                      - torch.log(tgt["K"][:, [0, 1], [0, 1]])).abs().max(1).values)
 
 
 # ======================================================================================

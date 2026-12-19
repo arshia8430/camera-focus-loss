@@ -11,12 +11,13 @@ from eval_framework.registry import register_metric
 from instance_metrics import instance_overlap
 
 
-def _binary_boundary(mask: np.ndarray) -> np.ndarray:
+def _binary_boundary(mask: np.ndarray, valid: np.ndarray) -> np.ndarray:
     """Extract 1-pixel interior boundary of a 2D boolean foreground mask."""
     if not mask.any():
         return mask
     # Pad with False so objects touching the image border still have boundary pixels.
-    padded = np.pad(mask, 1, mode="constant", constant_values=False)
+    # Unknown pixels cannot establish an inside/outside contour.
+    padded = np.pad(mask | ~valid, 1, mode="constant", constant_values=False)
     eroded = binary_erosion(padded, structure=np.ones((3, 3), dtype=bool), border_value=0)[1:-1, 1:-1]
     return mask & ~eroded
 
@@ -33,6 +34,10 @@ def instance_boundary_fscore(candidate: np.ndarray, target: np.ndarray, toleranc
         raise ValueError("Expected two nonempty instance maps with matching (H, W) shapes")
     if cand.dtype.kind not in "iu" or tgt.dtype.kind not in "iu":
         raise TypeError("Instance maps must contain integer labels")
+    if not np.isfinite(tolerance_px) or tolerance_px < 0:
+        raise ValueError("Boundary tolerance must be finite and nonnegative")
+    if any((labels < -1).any() for labels in (cand, tgt)):
+        raise ValueError("Instance IDs must be -1, 0, or positive")
 
     valid = (cand != -1) & (tgt != -1)
     if not valid.any():
@@ -47,8 +52,8 @@ def instance_boundary_fscore(candidate: np.ndarray, target: np.ndarray, toleranc
 
     f1_scores = []
     for obj_id in fg_ids:
-        b_c = _binary_boundary(cand_masked == obj_id)
-        b_t = _binary_boundary(tgt_masked == obj_id)
+        b_c = _binary_boundary(cand_masked == obj_id, valid)
+        b_t = _binary_boundary(tgt_masked == obj_id, valid)
         n_c, n_t = int(b_c.sum()), int(b_t.sum())
         if n_c == 0 and n_t == 0:
             continue

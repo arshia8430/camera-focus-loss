@@ -21,14 +21,31 @@ def rank_agreement(score: np.ndarray, reference_similarity: np.ndarray, k: int =
     rho = float(stats.spearmanr(s, r)[0])
     tau = float(stats.kendalltau(s, r)[0])
     n = len(r)
-    k_eff = min(int(k), n)
+    # Selecting every item makes overlap trivially one and is not a top-k test.
+    k_eff = min(int(k), n - 1)
     rel = stats.rankdata(r) - 1.0  # higher reference similarity -> higher relevance
-    top = np.argsort(-s)[:k_eff]
     disc = 1.0 / np.log2(np.arange(2, k_eff + 2))
     ideal = np.sort(rel)[::-1][:k_eff]
     denom = float((ideal * disc).sum())
-    ndcg = float((rel[top] * disc).sum() / denom) if denom > 0 else np.nan
-    overlap = len(set(top.tolist()) & set(np.argsort(-r)[:k_eff].tolist())) / float(k_eff)
+
+    def top_weights(values):
+        order = np.argsort(-values, kind="stable")
+        cuts = np.r_[0, np.flatnonzero(np.diff(values[order])) + 1, n]
+        weights = np.zeros(n)
+        dcg = 0.0
+        for start, end in zip(cuts[:-1], cuts[1:]):
+            if start >= k_eff:
+                break
+            stop = min(end, k_eff)
+            members = order[start:end]
+            weights[members] = (stop - start) / len(members)
+            dcg += rel[members].mean() * disc[start:stop].sum()
+        return weights, dcg
+
+    selected, dcg = top_weights(s)
+    reference, _ = top_weights(r)
+    ndcg = float(dcg / denom) if denom > 0 else np.nan
+    overlap = float(selected @ reference / k_eff)
     return rho, tau, ndcg, overlap
 
 
@@ -48,6 +65,11 @@ def _oriented_series(df: pd.DataFrame, metric_specs: Dict[str, object]) -> Dict[
             vals = df[err_col].to_numpy(dtype=np.float64)
             if np.isfinite(vals).any():
                 oriented[label] = -vals
+    for column in ("depth_alignment", "surface_overlap", "instance_miou"):
+        if column in df:
+            values = df[column].to_numpy(dtype=np.float64)
+            if np.isfinite(values).any():
+                oriented[column] = values
     return oriented
 
 
@@ -62,9 +84,6 @@ def compute_correlation_matrix(
     mat = np.full((len(names), len(names)), np.nan, dtype=np.float64)
     for i, a in enumerate(names):
         for j, b in enumerate(names):
-            if i == j:
-                mat[i, j] = 1.0
-                continue
             va, vb = oriented[a], oriented[b]
             valid = np.isfinite(va) & np.isfinite(vb)
             if valid.sum() < 4 or np.std(va[valid]) <= 1e-12 or np.std(vb[valid]) <= 1e-12:
@@ -91,13 +110,18 @@ def compute_ranking_table(
         references.append(("Pose (-trans_m)", "-trans_m", oriented["-trans_m"]))
     if "-logf" in oriented:
         references.append(("Pose (-logf)", "-logf", oriented["-logf"]))
-    if reference_pose_metric in oriented:
+    if reference_pose_metric in metric_specs and reference_pose_metric in oriented:
         direction = "" if metric_specs[reference_pose_metric].higher_is_better else "-"
         references.append((f"Pose ({direction}{reference_pose_metric})", reference_pose_metric, oriented[reference_pose_metric]))
     if "IoU" in oriented:
         references.append(("Region (IoU)", "IoU", oriented["IoU"]))
+    elif "instance_miou" in oriented:
+        references.append(("Region (mIoU)", "instance_miou", oriented["instance_miou"]))
     if "DINOv2" in oriented:
         references.append(("Perceptual (DINOv2)", "DINOv2", oriented["DINOv2"]))
+    for column, title in (("depth_alignment", "Depth-aligned surface"), ("surface_overlap", "Shared visible surface")):
+        if column in df and df[column].notna().any():
+            references.append((title, column, df[column].to_numpy(dtype=float)))
 
     rows = []
     scenes = df["scene"].unique().tolist() if "scene" in df.columns else [None]
@@ -111,20 +135,35 @@ def compute_ranking_table(
             scene_metrics = []
             for sc in scenes:
                 mask = (df["scene"] == sc).to_numpy() if sc is not None else np.ones(len(df), dtype=bool)
-                rho, tau, ndcg, ov = rank_agreement(score[mask], ref_vals[mask], k=top_k)
-                if np.isfinite(rho):
-                    scene_metrics.append((rho, tau, ndcg, ov))
+                anchors = df["anchor"].to_numpy() if "anchor" in df else np.zeros(len(df), dtype=int)
+                per_anchor = []
+                for anchor in np.unique(anchors[mask]):
+                    selected = mask & (anchors == anchor)
+                    result = rank_agreement(score[selected], ref_vals[selected], k=top_k)
+                    if np.isfinite(result[0]):
+                        per_anchor.append(result)
+                if per_anchor:
+                    scene_metrics.append(np.mean(per_anchor, axis=0))
             if scene_metrics:
                 arr = np.asarray(scene_metrics, dtype=np.float64)
                 rho_m, tau_m, ndcg_m, ov_m = np.nanmean(arr, axis=0)
+                if len(arr) >= 2:
+                    rng = np.random.default_rng(0)
+                    sampled = arr[rng.integers(len(arr), size=(1000, len(arr))), 0].mean(axis=1)
+                    rho_lo, rho_hi = np.percentile(sampled, [2.5, 97.5])
+                else:
+                    rho_lo = rho_hi = np.nan
             else:
                 rho_m, tau_m, ndcg_m, ov_m = (np.nan, np.nan, np.nan, np.nan)
+                rho_lo = rho_hi = np.nan
             rows.append(
                 {
                     "metric": m_name,
                     "category": spec.category,
                     "reference": ref_name,
                     "spearman_rho": float(rho_m),
+                    "spearman_scene_bootstrap_lo": float(rho_lo),
+                    "spearman_scene_bootstrap_hi": float(rho_hi),
                     "kendall_tau": float(tau_m),
                     f"ndcg@{top_k}": float(ndcg_m),
                     f"top{top_k}_overlap": float(ov_m),

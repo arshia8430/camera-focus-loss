@@ -1,6 +1,7 @@
 """Runs camera optimization under selected losses and scores initial/trajectory/final views."""
 from __future__ import annotations
 
+from time import perf_counter
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -9,11 +10,11 @@ import pandas as pd
 from eval_framework.cache import CacheManager
 from eval_framework.config import EvalConfig
 from eval_framework.metrics.base import MetricContext
-from eval_framework.metrics.geometric import resolve_loss_key
+from eval_framework.metrics.geometric import resolve_loss_key, camera_loss_in_metres
 from eval_framework.metrics.perceptual import LPIPSMetric
 from eval_framework.registry import METRIC_REGISTRY
 from experiments.perturbations import cam_to_numpy
-from experiments.protocols import _render_and_cache_views, evaluate_metric_suite
+from experiments.protocols import _render_and_cache_views, _view_references, evaluate_metric_suite
 
 
 def _select_optimization_samples(
@@ -22,6 +23,8 @@ def _select_optimization_samples(
 ) -> List[Dict[str, Any]]:
     """Select balanced representative samples across scenes for fair optimization comparison."""
     per_scene_lists = []
+    eligible_scenes = sum(b["handle"].capabilities.optimization for b in scene_bundles.values())
+    two_or_more = max_samples is None or max_samples >= 2 * eligible_scenes
     for scene_id, bundle in scene_bundles.items():
         sc = bundle["handle"]
         if not sc.capabilities.optimization:
@@ -34,8 +37,8 @@ def _select_optimization_samples(
             df_s["logf"].to_numpy() / 0.02,
         ])
         ordered = np.argsort(difficulty, kind="stable")
-        # Median, then alternate across quantiles so small caps cover more than near starts.
-        positions = [len(ordered) // 2, 0, len(ordered) - 1]
+        # Include both difficulty extremes when the budget allows two starts per scene.
+        positions = [0, len(ordered) - 1, len(ordered) // 2] if two_or_more else [len(ordered) // 2, 0, len(ordered) - 1]
         for denominator in (4, 8, 16, 32, 64):
             if denominator > 2 * len(ordered):
                 break
@@ -75,6 +78,7 @@ def run_optimization_benchmark(
     cfg: EvalConfig,
     dataset_name: str,
     cache: CacheManager,
+    learning_rates: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Run existing `optim.optimize` across selected losses and evaluate all metrics on recovered views."""
     opt_cfg = cfg.optimization
@@ -145,6 +149,7 @@ def run_optimization_benchmark(
 
     traj_rows = []
     final_rows = []
+    objective_rows = []
     visual_records: Dict[str, Dict[str, Any]] = {}
     need_rgb = cfg.visualization.enabled or any("rgb" in metric.spec.required_inputs for metric in eval_metrics)
     need_masks = cfg.visualization.enabled or any("masks" in metric.spec.required_inputs for metric in eval_metrics)
@@ -206,6 +211,7 @@ def run_optimization_benchmark(
             views = _render_and_cache_views(
                 sc, renderer_camera(t_cam), renderer_camera(safe_cam), cache, cfg.image_size,
                 need_rgb=need_rgb, need_masks=need_masks,
+                need_depth=bool(eval_metrics) and sc.capabilities.depth,
             )
             err = pose_errors(cam_batch, t_cam)
             pose_err = {"rot_deg": err["rot_deg"].detach().cpu().numpy(),
@@ -223,6 +229,7 @@ def run_optimization_benchmark(
                 pts=pts,
                 cache=cache,
                 tag=f"opt_{opt_label}_step{step}",
+                extra={"unit": sc.unit},
             )
             m_vals, _ = evaluate_metric_suite(eval_metrics, ctx)
             # Invalidate image/region metrics on out-of-bounds/invalid camera views rather than reporting target fallback.
@@ -253,10 +260,18 @@ def run_optimization_benchmark(
                     "rotation_threshold_deg": ROT_T,
                     "translation_threshold_m": thr_t.detach().cpu().numpy() / sc.unit,
                     "log_focal_threshold": LOGF_T,
+                    "scene_units_per_metre": sc.unit,
                 }
             )
             for k, v in m_vals.items():
                 df_step[k] = v
+            references = _view_references(sc, {"target_cam": t_cam, "candidate_cam": safe_cam}, views)
+            for k, v in references.items():
+                v[~valid_mask] = np.nan
+                df_step[k] = v
+            for key, array in cam_to_numpy(cam_batch).items():
+                for j, component in enumerate(array.reshape(n_b, -1).T):
+                    df_step[f"camera_{key}_{j}"] = component
             return df_step, views
 
         # Score initial views once and attach to visual records.
@@ -283,6 +298,7 @@ def run_optimization_benchmark(
             }
 
         target_rgb = None
+        hard_target_rgb = None
         for opt_label, loss_key, objective, rgb_loss in active_losses:
             if loss_key == "Reproj-px" and pts is None:
                 skipped[opt_label].add("3D points unavailable")
@@ -297,13 +313,56 @@ def run_optimization_benchmark(
 
                 def loss_fn(camera, target, ctx):
                     return objective(sc.render_optimization_rgb(camera), target_rgb)
+                guard = None
+                if opt_cfg.guard_image_objective:
+                    def rgb_tensor(rgb):
+                        return torch.as_tensor(np.asarray(rgb).copy(), device=dev).permute(0, 3, 1, 2).float() / 255
+
+                    if hard_target_rgb is None:
+                        raw = init_views["target_rgb"]
+                        if raw is None:
+                            raw = sc.render_rgb(renderer_camera(t_cam))
+                        hard_target_rgb = rgb_tensor(raw)
+
+                    def guard(camera):
+                        valid = view_valid(camera)
+                        scores = torch.full((len(valid),), float("inf"), device=dev)
+                        if valid.any():
+                            idx = torch.as_tensor(np.flatnonzero(valid), device=dev)
+                            render_cam = renderer_camera({k: v[idx] for k, v in camera.items()})
+                            candidate = rgb_tensor(sc.render_rgb(render_cam))
+                            scores[idx] = objective(candidate, hard_target_rgb[idx])
+                        return scores
             else:
-                loss_fn = objective
+                guard = None
+
+                def loss_fn(camera, target, ctx):
+                    return camera_loss_in_metres(objective, camera, target, ctx, sc.unit)
 
             snaps: List[Dict[str, torch.Tensor]] = []
-            rec = optimize(loss_fn, data, lr=opt_cfg.lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps))
+            objective_trace, acceptance_trace = [], []
+            lr = (learning_rates or {}).get(opt_label, opt_cfg.image_lr if rgb_loss else opt_cfg.lr)
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            started = perf_counter()
+            rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
+                           translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
+                           acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks)
+            if dev.type == "cuda":
+                torch.cuda.synchronize()
+            elapsed = perf_counter() - started
             conv = metrics_from_record(rec)
             completed[opt_label] += 1
+            objectives = torch.stack(objective_trace).cpu().numpy()
+            acceptance = (torch.stack(acceptance_trace).cpu().numpy() if acceptance_trace
+                          else np.full_like(objectives, np.nan))
+            objective_rows.append(pd.DataFrame({
+                "dataset": dataset_name, "scene": scene_id, "optimizer": opt_label,
+                "sample_uid": np.tile([s["sample_uid"] for s in sc_samples], opt_cfg.steps + 1),
+                "step": np.repeat(np.arange(opt_cfg.steps + 1), len(sc_samples)),
+                "objective_loss": objectives.ravel(),
+                "acceptance_loss": acceptance.ravel(),
+            }))
             for step_idx, snap_cam in zip(snap_steps, snaps, strict=True):
                 if step_idx == 0:
                     df_step = df_init.copy()
@@ -313,12 +372,10 @@ def run_optimization_benchmark(
                 else:
                     valid_mask = view_valid(snap_cam)
                     df_step, views = score_camera_batch(snap_cam, opt_label, step_idx, valid_mask)
-                with torch.no_grad():
-                    # Preserve pose/error rows for divergent cameras without rendering their objective.
-                    objective_vals = np.full(len(sc_samples), np.nan)
-                    if valid_mask.all() or not rgb_loss:
-                        objective_vals = loss_fn(snap_cam, t_cam, data["ctx"]).detach().cpu().numpy()
-                    df_step["objective_loss"] = objective_vals
+                df_step["objective_loss"] = objectives[step_idx]
+                df_step["acceptance_loss"] = acceptance[step_idx]
+                df_step["learning_rate"] = lr
+                df_step["image_guard"] = guard is not None
                 traj_rows.append(df_step)
 
                 for idx_s, s in enumerate(sc_samples):
@@ -343,6 +400,9 @@ def run_optimization_benchmark(
             df_fin["speed90"] = conv["speed90"].detach().cpu().numpy()
             df_fin["first_hit_speed"] = conv["speed_hit"].detach().cpu().numpy()
             df_fin["pose_success"] = conv["succ_final"].detach().cpu().numpy()
+            df_fin["batch_time_s"] = elapsed
+            df_fin["batch_size"] = len(sc_samples)
+            df_fin["normalized_pose_error"] = conv["comp_final"].detach().cpu().numpy()
             final_rows.append(df_fin)
             for idx_s, s in enumerate(sc_samples):
                 uid = s["sample_uid"]
@@ -373,5 +433,6 @@ def run_optimization_benchmark(
         "optimizer_statuses": opt_statuses,
         "trajectory": df_traj,
         "final": df_final,
+        "objective_trace": pd.concat(objective_rows, ignore_index=True) if objective_rows else pd.DataFrame(),
         "visual_records": visual_records,
     }

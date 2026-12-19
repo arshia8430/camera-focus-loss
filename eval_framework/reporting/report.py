@@ -77,8 +77,11 @@ def write_dataset_report(
     opt_summary = pd.DataFrame()
     if not opt_res.get("final", pd.DataFrame()).empty:
         fin = opt_res["final"]
-        num_cols = [c for c in ["pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc"] if c in fin.columns]
+        num_cols = [c for c in ["pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc",
+                               "learning_rate", "normalized_pose_error"] if c in fin.columns]
         extra_cols = [m for m in metric_specs if m in fin.columns and fin[m].notna().any()]
+        extra_cols += [name for name in ("depth_alignment", "surface_overlap", "instance_miou")
+                       if name in fin and fin[name].notna().any()]
         grouped = fin.groupby("optimizer", sort=False)
         opt_summary = grouped[num_cols + extra_cols].mean()
         opt_summary["n_samples"] = grouped.size()
@@ -91,6 +94,7 @@ def write_dataset_report(
         "Steps to stable success cover the full optimization trace. A failed trial receives the step budget. "
         "View metrics score rendered checkpoints. Average precision is reported as PR AUC. "
         "Separability compares pairs within each labeling rule."
+        " The dedicated live separability sample is balanced by reference labels and kept separate from ranking pairs."
     )
 
     md_sections = [
@@ -112,6 +116,7 @@ def write_dataset_report(
         "## Sensitivity to Isolated Translation, Rotation, and Focal Perturbations",
         _df_to_markdown(sens_df, max_rows=60),
         "## View Separability (Similar vs. Different Views)",
+        "[Class coverage and rejected proposals](separability_coverage.csv)" if (out_dir / "separability_coverage.csv").is_file() else "_Separability disabled._",
         _df_to_markdown(sep_df, max_rows=40),
         "## Optimization Benchmark",
         (
@@ -119,6 +124,8 @@ def write_dataset_report(
             + _df_to_markdown(opt_summary, max_rows=30)
         ),
         _df_to_markdown(opt_statuses),
+        "[Tuning trials](optimization_tuning.csv)" if (out_dir / "optimization_tuning.csv").is_file() else "_Fixed learning rates._",
+        "[Step-by-step objective trace](optimization_objective_trace.csv)" if (out_dir / "optimization_objective_trace.csv").is_file() else "",
         "## Analytical Plots",
     ]
     for title, p in plots.items():
@@ -168,8 +175,11 @@ h1,h2,h3,h4{{color:#f8fafc;}}
 <h2>Ranking Agreement</h2>{_df_to_html(rank_df, 60)}
 <h2>Perturbation Sensitivity</h2>{_df_to_html(sens_df, 60)}
 <h2>View Separability</h2>{_df_to_html(sep_df, 40)}
+{('<p><a href="separability_coverage.csv">Class coverage and rejected proposals</a></p>' if (out_dir / "separability_coverage.csv").is_file() else '')}
 <h2>Optimization Benchmark ({html.escape(str(opt_res.get('status')))})</h2>{_df_to_html(opt_summary, 30)}
 {_df_to_html(opt_statuses)}
+{('<p><a href="optimization_tuning.csv">Tuning trials</a></p>' if (out_dir / "optimization_tuning.csv").is_file() else '')}
+{('<p><a href="optimization_objective_trace.csv">Step-by-step objective trace</a></p>' if (out_dir / "optimization_objective_trace.csv").is_file() else '')}
 <h2>Analytical Plots</h2>{plot_html}
 <h2>Visual Comparison Cards</h2>{card_html}
 </body></html>"""

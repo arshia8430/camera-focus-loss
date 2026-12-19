@@ -12,13 +12,17 @@ datasets:
 
 dataset_options:
   synth:
-    scenes: [10, 11, 12, 13, 14]
-    n_pairs_per_scene: 24
-    perturbation_scales: [0.15, 0.35, 0.65, 1.0]
+    scenes: [10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    tuning_scenes: [0, 1, 2]
+    n_anchors_per_scene: 3
+    n_pairs_per_scene: 48
+    perturbation_scales: [0.02, 0.08, 0.35, 0.65, 1.0]
   hssd:
-    scenes: [10, 11, 12]
-    n_pairs_per_scene: 16
-    perturbation_scales: [0.15, 0.35, 0.65, 1.0]
+    scenes: [10, 11, 12, 13, 14, 15]
+    tuning_scenes: [0, 1, 2]
+    n_anchors_per_scene: 3
+    n_pairs_per_scene: 36
+    perturbation_scales: [0.02, 0.08, 0.35, 0.65, 1.0]
   intergs:
     scenes: []
     n_pairs_per_scene: 16
@@ -76,6 +80,8 @@ evaluation:
     focal_ratios: [0.60, 0.80, 0.90, 1.10, 1.25, 1.50]
   separability:
     enabled: true
+    reference: depth_alignment
+    pairs_per_class_per_scene: 8
     positive_miou_min: 0.35
     negative_miou_max: 0.10
     positive_rot_deg_max: 12.0
@@ -91,11 +97,17 @@ optimization:
     - SoftGrid
     - P-MSE
     - SE3-geo
-  max_samples: 8
+    - MSE
+  max_samples: 20
   steps: 300
   lr: 0.05
   snap_every: 50
-  allow_differentiable_image: false
+  allow_differentiable_image: true
+  image_lr: 0.005
+  guard_image_objective: true
+  tune_learning_rates: true
+  tuning_steps: 100
+  tuning_max_samples: 6
 
 visualization:
   enabled: true

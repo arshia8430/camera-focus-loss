@@ -13,22 +13,27 @@ from eval_framework.registry import register_dataset
 class HSSDSceneHandle(SceneHandle):
     """Wraps an HSSD `scene.py` scene dictionary with the unified SceneHandle API."""
 
-    def __init__(self, scene_id: Any, capabilities: DatasetCapabilities, image_size: int = 224) -> None:
+    def __init__(self, scene_id: Any, capabilities: DatasetCapabilities, image_size: int = 224, root=None) -> None:
         super().__init__(dataset_name="hssd", scene_id=scene_id, capabilities=capabilities)
         self.image_size = image_size
+        self.root = root
 
     @property
     def sc(self):
-        from scene import make_scene
+        from scene import make_scene, set_hssd_root
+
+        if self.root is not None:
+            set_hssd_root(self.root)
 
         sc = make_scene(int(self.scene_id))
         self.unit = float(sc["unit"])
         return sc
 
     def cache_identity(self):
-        from scene import CAM_MODE, __file__ as source
+        import scene
 
-        return super().cache_identity(), self.sc["hssd_id"], CAM_MODE, mesh_source_identity(source)
+        sid = self.sc["hssd_id"]
+        return super().cache_identity(), sid, scene.CAM_MODE, str(scene.HSSD_ROOT), mesh_source_identity(scene.__file__)
 
     def points_3d(self, max_points: int = 512):
         return self.sc["pts"][:max_points]
@@ -135,4 +140,5 @@ class HSSDDatasetAdapter(BaseDatasetAdapter):
         )
 
     def load_scene(self, scene_id: Any) -> SceneHandle:
-        return HSSDSceneHandle(scene_id=int(scene_id), capabilities=self.capabilities(), image_size=self.image_size)
+        return HSSDSceneHandle(scene_id=int(scene_id), capabilities=self.capabilities(), image_size=self.image_size,
+                               root=self.options.root)

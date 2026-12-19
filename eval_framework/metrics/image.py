@@ -24,6 +24,12 @@ def _to_float_images(arr: np.ndarray) -> np.ndarray:
     return np.clip(x, 0.0, 1.0)
 
 
+def _paired_images(a, b):
+    a, b = _to_float_images(a), _to_float_images(b)
+    if a.ndim != 4 or a.shape != b.shape or not all(a.shape[1:]) or a.shape[-1] not in (1, 3):
+        raise ValueError("RGB batches must have equal nonempty (B,H,W,C) shapes")
+    return a, b
+
 def _ssim_pair_terms(x: np.ndarray, y: np.ndarray, sigma: float = 1.5) -> Tuple[float, float]:
     """Compute mean SSIM and mean contrast-structure term (CS) for one (H, W, C) pair."""
     c1 = 0.01 ** 2
@@ -55,7 +61,7 @@ def _downsample_2x(img: np.ndarray) -> np.ndarray:
 
 
 def compute_mse(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
-    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    a, b = _paired_images(cand_rgb, tgt_rgb)
     return np.mean((a - b) ** 2, axis=(1, 2, 3))
 
 
@@ -67,21 +73,20 @@ def compute_psnr(cand_rgb: np.ndarray, tgt_rgb: np.ndarray, max_db: float = 100.
 
 
 def compute_ssim(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
-    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    a, b = _paired_images(cand_rgb, tgt_rgb)
     return np.asarray([_ssim_pair_terms(a[i], b[i])[0] for i in range(len(a))], dtype=np.float64)
 
 
 def compute_msssim(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
-    a, b = _to_float_images(cand_rgb), _to_float_images(tgt_rgb)
+    a, b = _paired_images(cand_rgb, tgt_rgb)
     out = np.empty(len(a), dtype=np.float64)
     for i in range(len(a)):
         xi, yi = a[i], b[i]
         weights = list(_MS_SSIM_WEIGHTS)
         # Adapt scale count if image is smaller than 176 px.
         max_scales = min(len(weights), max(1, int(math.log2(min(xi.shape[:2]) / 11)) + 1))
-        if max_scales < len(weights):
-            w_sub = np.asarray(weights[:max_scales], dtype=np.float64)
-            weights = (w_sub / w_sub.sum()).tolist()
+        w_sub = np.asarray(weights[:max_scales], dtype=np.float64)
+        weights = (w_sub / w_sub.sum()).tolist()
         prod = 1.0
         for s_idx, w in enumerate(weights):
             ssim_val, cs_val = _ssim_pair_terms(xi, yi)

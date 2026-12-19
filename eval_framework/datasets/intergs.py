@@ -100,6 +100,13 @@ class InterGSPreRenderedSceneHandle(SceneHandle):
             raise ValueError("InteriorGS points_3d must be a nonempty finite (N,3) array")
         return pts[:max_points]
 
+    def _load_depth(self, rel_path, rgb_size):
+        arr = np.load(self.scene_dir / rel_path, allow_pickle=False)
+        if arr.shape != rgb_size[::-1] or arr.dtype.kind not in "fiu":
+            raise ValueError(f"{rel_path} must be an axial depth array in metres aligned to its RGB image")
+        arr = np.where(np.isfinite(arr) & (arr > 0), arr, -1).astype(np.float32)
+        return np.asarray(Image.fromarray(arr).resize((self.image_size, self.image_size), Image.Resampling.NEAREST))
+
     def get_prerendered_pairs(self, rng: np.random.Generator, max_pairs: Optional[int] = None) -> Optional[Dict[str, Any]]:
         pairs = list(self.manifest.get("pairs", []))
         if max_pairs is not None and len(pairs) > max_pairs:
@@ -110,6 +117,7 @@ class InterGSPreRenderedSceneHandle(SceneHandle):
 
         out = {"scales": np.asarray([float(p.get("scale", np.nan)) for p in pairs], dtype=np.float32)}
         have_masks = ["target_mask" in p and "candidate_mask" in p for p in pairs]
+        have_depth = ["target_depth" in p and "candidate_depth" in p for p in pairs]
         for side in ("target", "candidate"):
             images, sizes = zip(*(self._load_rgb(p[f"{side}_rgb"]) for p in pairs))
             cams = [read_camera(p[f"{side}_cam"], size) for p, size in zip(pairs, sizes)]
@@ -120,6 +128,16 @@ class InterGSPreRenderedSceneHandle(SceneHandle):
                 np.full((self.image_size, self.image_size), -1, dtype=np.int32)
                 for p, size, has_mask in zip(pairs, sizes, have_masks)
             ]) if any(have_masks) else None
+            out[f"{side}_depth"] = np.stack([
+                self._load_depth(p[f"{side}_depth"], size) if has_depth else
+                np.full((self.image_size, self.image_size), -1, dtype=np.float32)
+                for p, size, has_depth in zip(pairs, sizes, have_depth)
+            ]) if any(have_depth) else None
+        # A ranking compares camera candidates sharing a target within a scene.
+        targets = out["target_cam"]
+        keys = np.concatenate([targets["t"], targets["K"].reshape(len(pairs), -1),
+                               targets["R"].reshape(len(pairs), -1)], axis=1)
+        _, out["anchors"] = np.unique(keys, axis=0, return_inverse=True)
         labels = [p.get("similar", -1) for p in pairs]
         if any(label not in {-1, 0, 1} for label in labels):
             raise ValueError("InteriorGS similar labels must be 0, 1, or omitted")
@@ -201,7 +219,8 @@ class InterGSDatasetAdapter(BaseDatasetAdapter):
         live = "live" in modes
         return DatasetCapabilities(
             rgb=True,
-            depth=live,
+            depth=live or any("target_depth" in p and "candidate_depth" in p
+                              for data in manifests for p in data.get("pairs", [])),
             instance_masks=has_masks,
             points_3d=live or any("points_3d" in data for data in manifests),
             camera_params=True,
@@ -244,6 +263,7 @@ class InterGSDatasetAdapter(BaseDatasetAdapter):
             manifest=manifest,
             capabilities=DatasetCapabilities(
                 instance_masks=any("target_mask" in p and "candidate_mask" in p for p in pairs),
+                depth=any("target_depth" in p and "candidate_depth" in p for p in pairs),
                 points_3d="points_3d" in manifest,
             ),
             image_size=self.image_size,

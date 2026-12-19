@@ -18,7 +18,7 @@ def main() -> None:
     parser.add_argument("--intergs-root", type=Path, help="Override the local InteriorGS root")
     parser.add_argument("--intergs-mode", choices=["auto", "prerendered", "live"])
     parser.add_argument("--quick", action="store_true", help="Cap samples/steps for a fast verification run")
-    parser.add_argument("--strict", action="store_true", help="Fail if a requested dataset, metric, or optimizer is unavailable")
+    parser.add_argument("--strict", action="store_true", help="Fail if requested datasets, metrics, analyses, or optimizers are incomplete")
     args = parser.parse_args()
 
     try:
@@ -36,6 +36,11 @@ def main() -> None:
     if args.quick:
         cfg.evaluation.max_samples = min(cfg.evaluation.max_samples or 12, 12)
         cfg.evaluation.sensitivity.n_anchors_per_scene = min(cfg.evaluation.sensitivity.n_anchors_per_scene, 1)
+        cfg.evaluation.separability.pairs_per_class_per_scene = min(cfg.evaluation.separability.pairs_per_class_per_scene, 2)
+        for options in cfg.dataset_options.values():
+            options.n_anchors_per_scene = 1
+            options.scenes = options.scenes[:2]
+        cfg.optimization.tune_learning_rates = False
         cfg.optimization.max_samples = min(cfg.optimization.max_samples or 3, 3)
         cfg.optimization.steps = min(cfg.optimization.steps, 30)
         cfg.optimization.snap_every = min(cfg.optimization.snap_every, 15)
@@ -55,6 +60,9 @@ def main() -> None:
         or any(m["status"] != "ok" for m in ds.get("metric_statuses", {}).values())
         or ds.get("optimization_status") not in {"ok", "disabled"}
         or any(o["status"] != "ok" for o in ds.get("optimizer_statuses", []))
+        or any(ds.get(stage) not in {"ok", "disabled"}
+               for stage in ("correlation_status", "sensitivity_status", "separability_status", "tuning_status")
+               if stage in ds)
         for ds in datasets
     ):
         parser.exit(1, "Some requested work was unavailable or incomplete. See manifest.json.\n")

@@ -14,7 +14,9 @@ class DatasetOptions:
 
     scenes: List[int | str] = field(default_factory=lambda: [10, 11, 12, 13, 14])
     n_pairs_per_scene: int = 24
+    n_anchors_per_scene: int = 1
     perturbation_scales: List[float] = field(default_factory=lambda: [0.15, 0.35, 0.65, 1.0])
+    tuning_scenes: List[int | str] = field(default_factory=list)
     # Optional path / mode overrides for external datasets (e.g. InteriorGS).
     root: Optional[str] = None
     mode: str = "auto"  # "auto" | "prerendered" | "live"
@@ -75,6 +77,9 @@ class SeparabilityConfig:
     """Configuration for testing whether metrics separate similar vs. different views."""
 
     enabled: bool = True
+    reference: str = "auto"  # auto, instance_miou, depth_alignment, pose, reference_labels
+    pairs_per_class_per_scene: int = 4
+    proposal_rounds: int = 5
     positive_miou_min: float = 0.35
     negative_miou_max: float = 0.10
     # Fallback geometric criteria when instance masks are unavailable on a dataset.
@@ -82,6 +87,10 @@ class SeparabilityConfig:
     positive_trans_m_max: float = 0.45
     negative_rot_deg_min: float = 35.0
     negative_trans_m_min: float = 1.20
+    positive_logf_max: float = 0.10
+    negative_logf_min: float = 0.40
+    positive_depth_alignment_min: float = 0.70
+    negative_depth_alignment_max: float = 0.20
 
 
 @dataclass
@@ -108,6 +117,14 @@ class OptimizationConfig:
     lr: float = 0.05
     snap_every: int = 50
     allow_differentiable_image: bool = False
+    image_lr: float = 0.005
+    guard_image_objective: bool = True
+    image_backtracks: int = 3
+    tune_learning_rates: bool = False
+    tuning_rates: List[float] = field(default_factory=lambda: [0.005, 0.02, 0.05])
+    image_tuning_rates: List[float] = field(default_factory=lambda: [0.001, 0.005, 0.01])
+    tuning_max_samples: int = 6
+    tuning_steps: int = 100
 
 
 @dataclass
@@ -163,6 +180,11 @@ class EvalConfig:
             "optimization.snap_every": opt.snap_every,
             "evaluation.top_k": ev.top_k,
             "visualization.dpi": vis.dpi,
+            "separability.pairs_per_class_per_scene": ev.separability.pairs_per_class_per_scene,
+            "separability.proposal_rounds": ev.separability.proposal_rounds,
+            "optimization.image_backtracks": opt.image_backtracks,
+            "optimization.tuning_max_samples": opt.tuning_max_samples,
+            "optimization.tuning_steps": opt.tuning_steps,
         }
         for field_name, value in limits.items():
             if value is None and field_name.endswith("max_samples"):
@@ -171,6 +193,11 @@ class EvalConfig:
                 raise ValueError(f"{field_name} must be a positive integer")
         if not math.isfinite(opt.lr) or opt.lr <= 0:
             raise ValueError("optimization.lr must be finite and positive")
+        for rate in [opt.image_lr, *opt.tuning_rates, *opt.image_tuning_rates]:
+            if not math.isfinite(rate) or rate <= 0:
+                raise ValueError("Optimization learning rates must be finite and positive")
+        if opt.tune_learning_rates and (not opt.tuning_rates or not opt.image_tuning_rates):
+            raise ValueError("Learning-rate tuning requires nonempty rate grids")
         if vis.num_samples < 0 or ev.sensitivity.n_anchors_per_scene < 0:
             raise ValueError("Visualization and sensitivity sample counts must be nonnegative")
         if any(not math.isfinite(x) or x <= 0 for x in ev.sensitivity.focal_ratios):
@@ -185,9 +212,19 @@ class EvalConfig:
         if not (0 <= sep.positive_rot_deg_max < sep.negative_rot_deg_min <= 180
                 and 0 <= sep.positive_trans_m_max < sep.negative_trans_m_min):
             raise ValueError("Separability pose thresholds must leave room between the positive and negative classes")
+        if not 0 <= sep.positive_logf_max < sep.negative_logf_min:
+            raise ValueError("Separability focal thresholds must leave room between classes")
+        if not 0 <= sep.negative_depth_alignment_max < sep.positive_depth_alignment_min <= 1:
+            raise ValueError("Separability depth alignment thresholds must leave room between classes")
+        if sep.reference not in {"auto", "instance_miou", "depth_alignment", "pose", "reference_labels"}:
+            raise ValueError(f"Unknown separability reference {sep.reference!r}")
         for name, options in self.dataset_options.items():
             if not isinstance(options.n_pairs_per_scene, int) or options.n_pairs_per_scene < 1:
                 raise ValueError(f"{name}.n_pairs_per_scene must be a positive integer")
+            if not isinstance(options.n_anchors_per_scene, int) or options.n_anchors_per_scene < 1:
+                raise ValueError(f"{name}.n_anchors_per_scene must be a positive integer")
+            if set(map(str, options.scenes)) & set(map(str, options.tuning_scenes)):
+                raise ValueError(f"{name} tuning and evaluation scenes must be disjoint")
             levels = options.perturbation_scales
             if any(not math.isfinite(x) or x < 0 for x in levels) or len(levels) != len(set(levels)):
                 raise ValueError(f"{name}.perturbation_scales must contain distinct finite nonnegative numbers")

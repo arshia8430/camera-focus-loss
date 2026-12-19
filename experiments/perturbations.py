@@ -45,11 +45,13 @@ def compute_pose_errors_np(cam: Dict[str, Any], tgt: Dict[str, Any], unit: float
     c, g = cam_to_numpy(cam), cam_to_numpy(tgt)
     rel = np.matmul(np.swapaxes(c["R"], -1, -2), g["R"])
     trace = np.trace(rel, axis1=-2, axis2=-1)
-    cos_theta = np.clip((trace - 1.0) * 0.5, -1.0, 1.0)
-    rot_deg = np.rad2deg(np.arccos(cos_theta))
+    vee = np.stack([rel[:, 2, 1] - rel[:, 1, 2], rel[:, 0, 2] - rel[:, 2, 0],
+                    rel[:, 1, 0] - rel[:, 0, 1]], axis=1) * 0.5
+    rot_deg = np.rad2deg(np.arctan2(np.linalg.norm(vee, axis=1), (trace - 1) * 0.5))
     trans_raw = np.linalg.norm(c["t"] - g["t"], axis=-1)
     trans_m = trans_raw / max(float(unit), 1e-12)
-    logf = np.abs(np.log(np.maximum(c["K"][:, 0, 0], 1e-8)) - np.log(np.maximum(g["K"][:, 0, 0], 1e-8)))
+    logf = np.max(np.abs(np.log(np.maximum(c["K"][:, [0, 1], [0, 1]], 1e-8))
+                         - np.log(np.maximum(g["K"][:, [0, 1], [0, 1]], 1e-8))), axis=1)
     return {
         "rot_deg": rot_deg.astype(np.float32),
         "trans_raw": trans_raw.astype(np.float32),
@@ -165,6 +167,7 @@ def build_pair_suite(
     rng: np.random.Generator,
     n_pairs: int,
     scales: Sequence[float],
+    n_anchors: int = 1,
 ) -> Dict[str, Any]:
     """Sample valid target/candidate camera pairs spanning perturbation scales."""
     prerendered = scene_handle.get_prerendered_pairs(rng, max_pairs=n_pairs)
@@ -173,6 +176,28 @@ def build_pair_suite(
     if not scene_handle.capabilities.live_render:
         raise ValueError(f"No exported pairs for scene {scene_handle.scene_id}")
 
+    n_anchors = min(n_anchors, n_pairs)
+    base, remainder = divmod(n_pairs, n_anchors)
+    suites = []
+    for anchor in range(n_anchors):
+        quota = base + int(anchor < remainder)
+        try:
+            suite = _sample_anchor_pairs(scene_handle, rng, quota, scales)
+        except ValueError:
+            continue
+        suite["anchors"] = np.full(len(suite["scales"]), anchor, dtype=np.int32)
+        suites.append(suite)
+    if not suites:
+        raise ValueError(f"Could not sample valid camera pairs for {scene_handle.dataset_name} scene {scene_handle.scene_id}")
+    return {
+        "target_cam": _concat_cams([s["target_cam"] for s in suites]),
+        "candidate_cam": _concat_cams([s["candidate_cam"] for s in suites]),
+        "scales": np.concatenate([s["scales"] for s in suites]),
+        "anchors": np.concatenate([s["anchors"] for s in suites]),
+    }
+
+
+def _sample_anchor_pairs(scene_handle, rng, n_pairs, scales):
     gt = scene_handle.sample_gt(rng)
     levels = np.asarray(scales, dtype=np.float32)
     if not len(levels):
@@ -185,7 +210,18 @@ def build_pair_suite(
         if not quotas.any():
             break
         indices = np.repeat(np.arange(len(levels)), quotas * 3)
-        cand = scene_handle.sample_scaled_cams(rng, levels[indices], gt)
+        # Near starts must be local to the actual anchor, including its roll. Native
+        # coarse samplers can move the eye by a minimum distance even at scale zero.
+        has_near = levels[indices] <= 0.1
+        parts = []
+        for near in (True, False):
+            mask = has_near == near
+            if mask.any():
+                part = (sample_scaled_cameras(gt, rng, levels[indices][mask], scene_handle.unit) if near
+                        else scene_handle.sample_scaled_cams(rng, levels[indices][mask], gt))
+                parts.append((mask, part))
+        order = np.argsort(np.concatenate([np.flatnonzero(mask) for mask, _ in parts]))
+        cand = {key: value[order.tolist()] for key, value in _concat_cams([part for _, part in parts]).items()}
         valid = scene_handle.cam_valid(cand)
         take = np.zeros(len(indices), dtype=bool)
         for i in np.flatnonzero(quotas):
@@ -273,6 +309,7 @@ def label_separability_pairs(
     pose_errors: Dict[str, np.ndarray],
     region_miou: Optional[np.ndarray],
     sep_cfg,
+    depth_alignment: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, str]:
     """Label pairs as 1 (similar view), 0 (different view), or -1 (intermediate/excluded).
 
@@ -280,22 +317,33 @@ def label_separability_pairs(
     """
     n = len(pose_errors["rot_deg"])
     labels = np.full(n, -1, dtype=np.int32)
-    if region_miou is not None and np.isfinite(region_miou).any():
-        pos = np.isfinite(region_miou) & (region_miou >= sep_cfg.positive_miou_min)
-        neg = np.isfinite(region_miou) & (region_miou <= sep_cfg.negative_miou_max)
-        labels[pos] = 1
-        labels[neg] = 0
-        return labels, f"instance_miou (pos >= {sep_cfg.positive_miou_min}, neg <= {sep_cfg.negative_miou_max})"
+    mode = sep_cfg.reference
+    for name, scores, positive, negative in (
+        ("instance_miou", region_miou, sep_cfg.positive_miou_min, sep_cfg.negative_miou_max),
+        ("depth_alignment", depth_alignment, sep_cfg.positive_depth_alignment_min, sep_cfg.negative_depth_alignment_max),
+    ):
+        if mode not in {"auto", name}:
+            continue
+        if scores is not None and np.isfinite(scores).any():
+            finite = np.isfinite(scores)
+            labels[finite & (scores >= positive)] = 1
+            labels[finite & (scores <= negative)] = 0
+            return labels, f"{name} (pos >= {positive}, neg <= {negative})"
+        if mode == name:
+            return labels, f"{name} unavailable"
+    if mode == "reference_labels":
+        return labels, "reference_labels"
 
     pos = (pose_errors["rot_deg"] <= sep_cfg.positive_rot_deg_max) & (
         pose_errors["trans_m"] <= sep_cfg.positive_trans_m_max
-    )
+    ) & (pose_errors["logf"] <= sep_cfg.positive_logf_max)
     neg = (pose_errors["rot_deg"] >= sep_cfg.negative_rot_deg_min) | (
         pose_errors["trans_m"] >= sep_cfg.negative_trans_m_min
-    )
+    ) | (pose_errors["logf"] >= sep_cfg.negative_logf_min)
     labels[pos] = 1
     labels[neg] = 0
     return labels, (
-        f"pose_fallback (pos: rot<={sep_cfg.positive_rot_deg_max}deg & trans<={sep_cfg.positive_trans_m_max}m; "
-        f"neg: rot>={sep_cfg.negative_rot_deg_min}deg or trans>={sep_cfg.negative_trans_m_min}m)"
+        f"pose_fallback (pos: rot<={sep_cfg.positive_rot_deg_max}deg & trans<={sep_cfg.positive_trans_m_max}m"
+        f" & logf<={sep_cfg.positive_logf_max}; neg: rot>={sep_cfg.negative_rot_deg_min}deg"
+        f" or trans>={sep_cfg.negative_trans_m_min}m or logf>={sep_cfg.negative_logf_min})"
     )

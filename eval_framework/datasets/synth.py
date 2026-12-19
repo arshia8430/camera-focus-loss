@@ -13,10 +13,24 @@ from eval_framework.registry import register_dataset
 class SynthSceneHandle(SceneHandle):
     """Wraps a `synth_scene` dictionary with the unified SceneHandle API."""
 
-    def __init__(self, scene_id: Any, sc: Dict[str, Any], capabilities: DatasetCapabilities, image_size: int = 224) -> None:
-        super().__init__(dataset_name="synth", scene_id=scene_id, capabilities=capabilities, unit=float(sc["unit"]))
-        self.sc = sc
+    def __init__(self, scene_id: Any, capabilities: DatasetCapabilities, image_size: int = 224) -> None:
+        super().__init__(dataset_name="synth", scene_id=scene_id, capabilities=capabilities)
         self.image_size = image_size
+
+    @property
+    def sc(self):
+        from synth_scene import make_scene
+
+        # The renderer already maintains a two-scene LRU cache. Keeping a
+        # separate GPU mesh in every handle defeats that memory bound.
+        try:
+            scene = make_scene(int(self.scene_id))
+        except RuntimeError as exc:
+            if str(exc).startswith(("no free camera positions", "synthetic scene")):
+                raise ValueError(f"Unable to build synthetic scene {self.scene_id}: {exc}") from exc
+            raise
+        self.unit = float(scene["unit"])
+        return scene
 
     def cache_identity(self):
         from synth_scene import __file__ as source
@@ -29,7 +43,12 @@ class SynthSceneHandle(SceneHandle):
     def sample_gt(self, rng: np.random.Generator) -> Dict[str, Any]:
         from synth_scene import sample_gt
 
-        return sample_gt(rng, self.sc)
+        try:
+            return sample_gt(rng, self.sc)
+        except RuntimeError as exc:
+            if str(exc).startswith("no valid GT camera"):
+                raise ValueError(str(exc)) from exc
+            raise
 
     def sample_random_cams(self, rng: np.random.Generator, n: int, gt: Dict[str, Any]):
         from synth_scene import sample_random_cams
@@ -114,7 +133,4 @@ class SynthDatasetAdapter(BaseDatasetAdapter):
         )
 
     def load_scene(self, scene_id: Any) -> SceneHandle:
-        from synth_scene import make_scene
-
-        sc = make_scene(int(scene_id))
-        return SynthSceneHandle(scene_id=int(scene_id), sc=sc, capabilities=self.capabilities(), image_size=self.image_size)
+        return SynthSceneHandle(scene_id=int(scene_id), capabilities=self.capabilities(), image_size=self.image_size)

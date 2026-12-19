@@ -12,13 +12,19 @@ datasets:
 dataset_options:
   synth:
     scenes: [10, 11, 12]
-    n_pairs_per_scene: 20
+    tuning_scenes: [0, 1, 2]
+    n_anchors_per_scene: 3
+    n_pairs_per_scene: 30
   hssd:
     scenes: [10, 11, 12]
-    n_pairs_per_scene: 16
+    tuning_scenes: [0, 1, 2]
+    n_anchors_per_scene: 3
+    n_pairs_per_scene: 24
   intergs:
     scenes: [] # Discover folders, or list the specific held-out scene IDs.
-    n_pairs_per_scene: 16
+    tuning_scenes: [] # Supply disjoint native scene IDs when tuning InteriorGS.
+    n_anchors_per_scene: 3
+    n_pairs_per_scene: 24
     root: null
 
 metrics:
@@ -35,14 +41,19 @@ evaluation:
     n_anchors_per_scene: 2
   separability:
     enabled: true
+    reference: auto # Use depth_alignment for a common reference when all datasets provide depth.
+    pairs_per_class_per_scene: 6
 
 optimization:
   enabled: true
-  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo]
-  max_samples: 6
+  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, MSE]
+  max_samples: 9
   steps: 300
   lr: 0.05
   snap_every: 50
+  allow_differentiable_image: true
+  image_lr: 0.005
+  tune_learning_rates: true
 
 visualization:
   enabled: true

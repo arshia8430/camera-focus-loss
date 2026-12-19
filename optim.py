@@ -56,7 +56,9 @@ def load_split(scenes):
 # ======================================================================================
 # Optimisation
 # ======================================================================================
-def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None):
+def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None,
+             translation_scale=T_SCALE, objective_trace=None, acceptance_fn=None,
+             acceptance_trace=None, backtracks=3):
     """Optimise every camera of D independently (Adam + cosine LR) to match its GT camera under loss `fn`.
 
     Parameters per camera: translation offset dt (scaled by T_SCALE), rotation increment w (axis-angle) and log-focal lf.
@@ -71,25 +73,73 @@ def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=Non
     w = torch.zeros_like(dt, requires_grad=True)
     lf = torch.zeros_like(K0[:, 0, 0], requires_grad=True)
     opt = torch.optim.Adam([dt, w, lf], lr=lr, eps=1e-12)
+    parameters = [dt, w, lf]
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.01)
     rec = []
-    for it in range(steps + 1):
+    def camera():
         K = K0.clone()
         K[:, 0, 0] = K0[:, 0, 0] * lf.exp()
         K[:, 1, 1] = K0[:, 1, 1] * lf.exp()
-        c = dict(K=K, R=cam0["R"] @ axis_angle_to_matrix(w), t=cam0["t"] + T_SCALE * dt)
+        return dict(K=K, R=cam0["R"] @ axis_angle_to_matrix(w), t=cam0["t"] + translation_scale * dt)
+
+    accepted_value = None
+    for it in range(steps + 1):
+        c = camera()
         if snaps is not None and (it in snap_steps if snap_steps is not None else it % snap_every == 0):
             snaps.append({k: v.detach().clone() for k, v in c.items()})
         with torch.no_grad():
             e = pose_errors(c, gt)
             comp = torch.stack([e["rot_deg"] / ROT_T, e["trans"] / D["thr_t"], e["logf"] / LOGF_T])
             rec.append(torch.nan_to_num(comp, nan=1e6, posinf=1e6, neginf=1e6))
+        if acceptance_fn is not None:
+            with torch.no_grad():
+                if accepted_value is None:
+                    accepted_value = acceptance_fn(c).detach().clone()
+                if acceptance_trace is not None:
+                    acceptance_trace.append(accepted_value.clone())
+        if it == steps and objective_trace is None:
+            break
+        if it == steps:
+            with torch.no_grad():
+                values = fn(c, gt, D["ctx"])
+        else:
+            values = fn(c, gt, D["ctx"])
+        if objective_trace is not None:
+            objective_trace.append(values.detach().clone())
         if it == steps:
             break
-        loss = fn(c, gt, D["ctx"]).sum()
+        loss = values.sum()
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if acceptance_fn is not None:
+            for param in parameters:
+                if param.grad is not None:
+                    param.grad.nan_to_num_(nan=0.0, posinf=0.0, neginf=0.0)
+            before = [p.detach().clone() for p in parameters]
         opt.step()
+        if acceptance_fn is not None:
+            # Use gradients of the smooth surrogate to propose a camera, then
+            # accept only a physically valid, non-worsening measured RGB score.
+            with torch.no_grad():
+                deltas = [p - old for p, old in zip(parameters, before)]
+                accepted = torch.zeros_like(accepted_value, dtype=torch.bool)
+                for retry in range(backtracks):
+                    for p, old, delta in zip(parameters, before, deltas):
+                        mask = accepted.reshape(-1, *([1] * (p.ndim - 1)))
+                        p.copy_(torch.where(mask, p, old + delta * (0.5**retry)))
+                    score = acceptance_fn(camera())
+                    take = ~accepted & torch.isfinite(score) & (score < accepted_value)
+                    accepted_value = torch.where(take, score, accepted_value)
+                    accepted |= take
+                    if accepted.all():
+                        break
+                for p, old in zip(parameters, before):
+                    mask = accepted.reshape(-1, *([1] * (p.ndim - 1)))
+                    p.copy_(torch.where(mask, p, old))
+                    for name in ("exp_avg", "exp_avg_sq"):
+                        state = opt.state[p].get(name)
+                        if state is not None:
+                            state.mul_(mask)
         sched.step()
     return torch.stack(rec)
 

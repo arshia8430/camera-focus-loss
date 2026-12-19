@@ -100,6 +100,16 @@ def _paths_exist(api, paths):
 _IDS = None
 
 
+def set_hssd_root(root):
+    """Select the local HSSD data directory and invalidate scene caches if it changes."""
+    global HSSD_ROOT, _IDS
+    root = os.path.abspath(root)
+    if root != os.path.abspath(HSSD_ROOT):
+        HSSD_ROOT = root
+        _IDS = None
+        make_scene.cache_clear()
+
+
 def _scene_ids():
     """The NUM_SCENES scene ids that are used (deterministic, evenly spread over all available scenes)."""
     global _IDS

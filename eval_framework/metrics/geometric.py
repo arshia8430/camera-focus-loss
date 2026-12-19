@@ -76,6 +76,24 @@ def resolve_loss_key(name: str) -> str:
     return name
 
 
+def camera_loss_in_metres(fn, candidate, target, ctx, unit):
+    """Keep focus depth, direction weight and translations in common physical units."""
+    unit = float(unit)
+    if not np.isfinite(unit) or unit <= 0:
+        raise ValueError("Scene units per metre must be finite and positive")
+    candidate = {**candidate, "t": candidate["t"] / unit}
+    target = {**target, "t": target["t"] / unit}
+    loss_ctx = {**(ctx or {})}
+    if loss_ctx.get("pts") is not None:
+        # A common scene origin also makes Plücker moments comparable across scene layouts.
+        points = loss_ctx["pts"] / unit
+        center = points.mean(dim=-2)
+        candidate["t"] = candidate["t"] - center
+        target["t"] = target["t"] - center
+        loss_ctx["pts"] = points - center[..., None, :]
+    return fn(candidate, target, loss_ctx)
+
+
 class GeometricLossMetric(BaseMetric):
     """Evaluates any camera loss registered in `losses.LOSSES` without duplicating formulas."""
 
@@ -131,7 +149,8 @@ class GeometricLossMetric(BaseMetric):
             loss_ctx = {"pts": pts_t}
 
         with torch.no_grad():
-            vals = fn(to_dev_cam(ctx.candidate_cam), to_dev_cam(ctx.target_cam), loss_ctx)
+            vals = camera_loss_in_metres(fn, to_dev_cam(ctx.candidate_cam), to_dev_cam(ctx.target_cam), loss_ctx,
+                                         ctx.extra.get("unit", 1.0))
         return MetricResult(vals.detach().cpu().numpy().astype(np.float64), status="ok", reason="ok")
 
 

@@ -46,11 +46,13 @@ def _transformer_embedder(checkpoint, output):
         for i in range(0, len(rgb), 16):
             inputs = processor(images=list(rgb[i:i + 16]), return_tensors="pt").to(device)
             if output == "projected":
-                features = model.get_image_features(**inputs)
+                features = model.get_image_features(**inputs, return_dict=True)
                 if not torch.is_tensor(features):
                     features = features.pooler_output
             else:
-                features = model(**inputs).last_hidden_state[:, 0]
+                features = model(**inputs, return_dict=True).last_hidden_state[:, 0]
+            if features.ndim != 2 or not torch.isfinite(features).all() or (features.norm(dim=-1) == 0).any():
+                raise ValueError(f"{checkpoint} returned invalid image embeddings")
             batches.append(F.normalize(features.float(), dim=-1).cpu().numpy())
         return np.concatenate(batches, axis=0)
 
@@ -69,13 +71,17 @@ def _cached_embeddings(
     """Compute or retrieve cached L2-normalized image embeddings of shape (B, D)."""
     rgb_u8 = np.asarray(rgb, dtype=np.uint8)
     fp = fingerprint_array_dict({"rgb": rgb_u8})
-    key = fingerprint_payload({"rgb": fp, "checkpoint": checkpoint, "embedding_version": 2})
+    key = fingerprint_payload({"rgb": fp, "checkpoint": checkpoint, "embedding_version": 3})
     ns = "embeddings/" + fingerprint_payload({"dataset": dataset_name, "scene": scene_id, "metric": metric_name})
     if cache is not None:
         cached = cache.load_npz(ns, key)
         if cached is not None and "emb" in cached:
             return cached["emb"]
     emb = compute_fn(rgb_u8).astype(np.float32)
+    if emb.ndim != 2 or len(emb) != len(rgb_u8) or not np.isfinite(emb).all():
+        raise ValueError("Encoder must return one finite feature vector per input image")
+    if not np.allclose(np.linalg.norm(emb, axis=1), 1.0, atol=1e-4):
+        raise ValueError("Encoder returned non-unit feature vectors")
     if cache is not None:
         cache.save_npz(ns, key, {"emb": emb})
     return emb

@@ -121,12 +121,14 @@ def loss_pmse(cam, tgt, ctx=None):
 
 def loss_posenet(cam, tgt, ctx=None, beta=100.):
     qc, qt = quat_pair(cam, tgt)
-    lf = (torch.log(cam["K"][:, 0, 0]) - torch.log(tgt["K"][:, 0, 0])).abs()
+    lf = (torch.log(cam["K"][:, [0, 1], [0, 1]]) -
+          torch.log(tgt["K"][:, [0, 1], [0, 1]])).abs().max(1).values
     return l2(cam["t"] - tgt["t"]) + beta * l2(qc - qt) + lf
 
 
 def loss_se3(cam, tgt, ctx=None):
-    lf = (torch.log(cam["K"][:, 0, 0]) - torch.log(tgt["K"][:, 0, 0])).abs()
+    lf = (torch.log(cam["K"][:, [0, 1], [0, 1]]) -
+          torch.log(tgt["K"][:, [0, 1], [0, 1]])).abs().max(1).values
     return l2(cam["t"] - tgt["t"]) + so3_angle(cam["R"].transpose(1, 2) @ tgt["R"]) + lf
 
 

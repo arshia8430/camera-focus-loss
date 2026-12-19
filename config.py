@@ -76,7 +76,7 @@ SIGMAS = [1, 4, 8, 16,64]
 SG_RHO, SG_SIG, SG_ZF = [4, 12, 24, 48], [2, 4, 8], [1]      # SoftGrid: Gaussian width (px), sigma, zf
 
 # Bump this whenever ANY loss formula changes: it invalidates every cache that depends on the losses.
-LOSS_VERSION = "v2-signinv-sqrt"
+LOSS_VERSION = "v3-both-focal-axes"
 
 # --------------------------------------------------------------------------------------
 # Optimisation / convergence criteria (experiment 2 and its derivatives)

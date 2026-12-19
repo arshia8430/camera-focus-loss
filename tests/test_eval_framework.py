@@ -143,7 +143,7 @@ class _MockAdapter(BaseDatasetAdapter):
 
 
 def test_config_files_load_and_roundtrip(tmp_path: Path):
-    for rel in ("configs/default.yaml", "configs/kaggle_quick.yaml", "configs/multi_dataset.yaml"):
+    for rel in ("configs/default.yaml", "configs/kaggle_quick.yaml", "configs/multi_dataset.yaml", "configs/kaggle_all_metrics.yaml"):
         cfg = load_config(rel)
         assert cfg.datasets
         assert cfg.metrics.geometric
@@ -233,7 +233,10 @@ def test_intergs_unavailable_and_prerendered(tmp_path: Path):
     Image.fromarray(img_t).save(sc_dir / "t.png")
     Image.fromarray(img_c).save(sc_dir / "c.png")
     cam = {"K": [[32.0, 0.0, 16.0], [0.0, 32.0, 16.0], [0.0, 0.0, 1.0]], "R": np.eye(3).tolist(), "t": [0.0, 0.0, 0.0]}
-    manifest = {"unit": 1.0, "pairs": [{"target_cam": cam, "candidate_cam": cam, "target_rgb": "t.png", "candidate_rgb": "c.png", "scale": 0.1}]}
+    np.save(sc_dir / "d.npy", np.full((32, 32), 2.0, dtype=np.float32))
+    pair = {"target_cam": cam, "candidate_cam": cam, "target_rgb": "t.png", "candidate_rgb": "c.png",
+            "target_depth": "d.npy", "candidate_depth": "d.npy", "scale": 0.1}
+    manifest = {"unit": 1.0, "pairs": [{**pair, "similar": 0}, {**pair, "similar": 1}]}
     (sc_dir / "pairs.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     adapter_ok = InterGSDatasetAdapter(DatasetOptions(root=str(tmp_path), scenes=["scene_a"]), image_size=32)
@@ -241,8 +244,23 @@ def test_intergs_unavailable_and_prerendered(tmp_path: Path):
     assert ok2
     sc_handle = adapter_ok.load_scene("scene_a")
     pairs = sc_handle.get_prerendered_pairs(np.random.default_rng(0))
-    assert pairs is not None and pairs["target_rgb"].shape == (1, 32, 32, 3)
+    assert pairs is not None and pairs["target_rgb"].shape == (2, 32, 32, 3)
     assert pairs["target_cam"]["K"][0, 0, 0] == pytest.approx(224)
+    assert sc_handle.capabilities.depth and np.all(pairs["target_depth"] == 2)
+    options = DatasetOptions(root=str(tmp_path), scenes=["scene_a"], n_pairs_per_scene=1)
+    cfg = EvalConfig(image_size=32, output_dir=str(tmp_path / "out"), datasets=["intergs"],
+                     dataset_options={"intergs": options})
+    cfg.metrics.geometric = cfg.metrics.perceptual = cfg.metrics.region = []
+    cfg.metrics.image = ["MSE"]
+    cfg.evaluation.correlations = cfg.evaluation.sensitivity.enabled = False
+    cfg.optimization.enabled = cfg.visualization.enabled = False
+    cfg.evaluation.separability.reference = "reference_labels"
+    cfg.evaluation.separability.pairs_per_class_per_scene = 1
+    result = run_pipeline(cfg)
+    assert result["datasets"]["intergs"]["n_pairs"] == 1
+    assert result["datasets"]["intergs"]["separability_status"] == "ok"
+    sep = pd.read_csv(tmp_path / "out" / "intergs" / "separability_pairs.csv")
+    assert set(sep.separability_label) == {0, 1}
 
 
 def test_native_interiorgs_camera_transform_and_resolution(tmp_path, monkeypatch):
@@ -342,6 +360,11 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
     from dataclasses import replace
 
     class DifferentiableMock(_MockSceneHandle):
+        def render_rgb(self, cam):
+            tensors = {key: torch.as_tensor(value, dtype=torch.float32) for key, value in cam.items()}
+            rgb = self.render_optimization_rgb(tensors)
+            return rgb.permute(0, 2, 3, 1).mul(255).round().byte().cpu().numpy()
+
         def render_optimization_rgb(self, cam):
             x = torch.linspace(-1, 1, self.img_size, device=cam["t"].device)
             yy, xx = torch.meshgrid(x, x, indexing="ij")
@@ -394,9 +417,13 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
         start = trace[(trace.optimizer == label) & (trace.step == 0)].objective_loss.mean()
         end = final[final.optimizer == label].objective_loss.mean()
         assert np.isfinite(end) and end < start
+    objectives = pd.read_csv(root / "optimization_objective_trace.csv")
+    for _, sample in objectives[objectives.optimizer == "MSE"].groupby("sample_uid"):
+        assert (sample.acceptance_loss.diff().dropna() <= 1e-8).all()
     assert list((root / "visual_cards").glob("opt_*.png"))
     assert list((root / "visual_cards").glob("opt_*.gif"))
     assert (root / "plots" / "optimization_curves.png").is_file()
+    assert (root / "plots" / "optimization_objectives.png").is_file()
     assert (tmp_path / "cross_dataset_optimization.csv").is_file()
 
 
@@ -412,3 +439,127 @@ def test_differentiable_structural_scores_match_eval_metrics():
         assert np.allclose((1 - loss).detach().numpy(), reference(a_np, b_np), atol=3e-6)
         (grad,) = torch.autograd.grad(loss.sum(), a)
         assert torch.isfinite(grad).all() and grad.abs().max() > 0
+
+
+def test_depth_view_reference_identity_and_displacement():
+    from eval_framework.evaluation.view_reference import depth_view_reference
+
+    camera = _MockSceneHandle(1, 224).sample_gt(np.random.default_rng(1))
+    depth = np.full((1, 64, 64), 2.0)
+    identical = depth_view_reference(camera, camera, depth, depth)
+    assert identical["surface_overlap"][0] == pytest.approx(1.0)
+    assert identical["depth_alignment"][0] == pytest.approx(1.0)
+    shifted = apply_translation_sweep(camera, 1.0, [0.5], "right")
+    result = depth_view_reference(shifted, camera, depth, depth)
+    assert 0.65 < result["surface_overlap"][0] < 0.85
+    assert result["depth_alignment"][0] == 0.0
+    mismatch = depth_view_reference(camera, camera, depth, depth + 1.0)
+    assert mismatch["surface_overlap"][0] == 0.0
+
+
+def test_dedicated_separability_balances_each_scene(tmp_path):
+    options = DatasetOptions(scenes=[1, 2], n_pairs_per_scene=8, perturbation_scales=[1.0])
+    cfg = EvalConfig(image_size=64, output_dir=str(tmp_path), datasets=["mock_synth"],
+                     dataset_options={"mock_synth": options})
+    cfg.metrics.geometric = cfg.metrics.perceptual = []
+    cfg.metrics.image = ["MSE"]
+    cfg.metrics.region = ["IoU"]
+    cfg.evaluation.separability.reference = "pose"
+    cfg.evaluation.separability.pairs_per_class_per_scene = 3
+    cfg.evaluation.sensitivity.enabled = cfg.optimization.enabled = cfg.visualization.enabled = False
+    manifest = run_pipeline(cfg, dataset_adapters={"mock_synth": _MockAdapter(options, image_size=64)})
+    root = tmp_path / "mock_synth"
+    pairs = pd.read_csv(root / "pairs_metrics.csv")
+    separated = pd.read_csv(root / "separability_pairs.csv")
+    assert len(pairs) == 16
+    assert separated.groupby(["scene", "separability_label"]).size().tolist() == [3, 3, 3, 3]
+    assert pd.read_csv(root / "separability_summary.csv").roc_auc.notna().all()
+    assert manifest["datasets"]["mock_synth"]["separability_status"] == "ok"
+
+
+def test_guard_rejects_misleading_gradient():
+    torch = pytest.importorskip("torch")
+    from optim import optimize
+
+    camera = _MockSceneHandle(1, 224).sample_gt(np.random.default_rng(1))
+    camera = {key: torch.as_tensor(value) for key, value in camera.items()}
+    target = {key: value.clone() for key, value in camera.items()}
+    target["t"][:, 0] = 1.0
+    snaps, trace = [], []
+    data = {"cams": camera, "gt": target, "thr_t": torch.tensor([0.1]), "ctx": {}}
+
+    def surrogate(cam, target, ctx):
+        return (cam["t"][:, 0] + 1.0).square()
+
+    def hard_objective(cam):
+        return (cam["t"][:, 0] - 1.0).square()
+
+    optimize(surrogate, data, lr=0.1, steps=4, snaps=snaps, snap_every=1,
+             acceptance_fn=hard_objective, acceptance_trace=trace)
+    assert torch.equal(torch.stack(trace), torch.ones(5, 1))
+    assert torch.equal(snaps[-1]["t"], camera["t"])
+
+
+def test_learning_rate_tuning_uses_disjoint_held_out_scenes(tmp_path, monkeypatch):
+    from eval_framework.optimization import tuning
+
+    class TunableAdapter(_MockAdapter):
+        def load_scene(self, scene_id):
+            from dataclasses import replace
+            sc = super().load_scene(scene_id)
+            sc.capabilities = replace(sc.capabilities, optimization=True)
+            return sc
+
+    options = DatasetOptions(scenes=[1], tuning_scenes=[2], n_pairs_per_scene=6)
+    cfg = EvalConfig(datasets=["mock_synth"], dataset_options={"mock_synth": options})
+    cfg.optimization.tune_learning_rates = True
+    cfg.optimization.metrics = ["Hard"]
+    cfg.optimization.tuning_rates = [0.01, 0.02]
+    seen = []
+
+    def benchmark(bundles, metrics, config, dataset, cache, rates):
+        seen.extend(bundles)
+        lr = rates["Hard"]
+        return {"status": "ok", "final": pd.DataFrame({"scene": [2], "pose_success": [lr == 0.02],
+                                                        "normalized_pose_error": [1.0], "speed": [0.5]})}
+
+    monkeypatch.setattr(tuning, "run_optimization_benchmark", benchmark)
+    selected, table, status, _ = tuning.tune_learning_rates(TunableAdapter(options, 64), cfg, "mock_synth", [1], None)
+    assert seen == [2, 2]
+    assert selected == {"Hard": 0.02} and status == "ok"
+    assert table.selected.sum() == 1
+    with pytest.raises(ValueError, match="overlap"):
+        tuning.tune_learning_rates(TunableAdapter(options, 64), cfg, "mock_synth", [2], None)
+
+
+def test_metric_geometry_is_invariant_to_scene_units_and_origin():
+    torch = pytest.importorskip("torch")
+    from eval_framework.metrics.geometric import camera_loss_in_metres
+    from losses import LOSSES
+
+    sample = _MockSceneHandle(1, 224).sample_gt(np.random.default_rng(1))
+    target = {key: torch.as_tensor(value) for key, value in sample.items()}
+    candidate = {key: value.clone() for key, value in target.items()}
+    candidate["t"][:, 0] = 0.4
+    candidate["K"][:, 1, 1] *= 1.2
+    points = torch.tensor([[0.0, 0., 2.], [1., 1., 3.]])
+    offset = torch.tensor([20., -10., 4.])
+    shifted = lambda cam: {**cam, "t": cam["t"] * 3 + offset}
+    for key in ("Hard(zf=1)", "SE3-geo", "Ray-Plucker", "DenseRay", "Reproj-px"):
+        fn = LOSSES[key][0]
+        baseline = camera_loss_in_metres(fn, candidate, target, {"pts": points}, 1)
+        changed = camera_loss_in_metres(fn, shifted(candidate), shifted(target), {"pts": points * 3 + offset}, 3)
+        assert torch.allclose(baseline, changed, atol=1e-5, rtol=1e-4)
+    pose = compute_pose_errors_np(candidate, target)
+    assert pose["logf"][0] == pytest.approx(np.log(1.2), abs=1e-6)
+
+
+def test_tied_rank_agreement_is_order_invariant():
+    from eval_framework.evaluation.correlation import rank_agreement
+
+    scores = np.array([4.0, 3.0, 3.0, 1.0])
+    reference = np.array([4.0, 2.0, 3.0, 1.0])
+    first = rank_agreement(scores, reference, 2)
+    order = np.array([3, 2, 1, 0])
+    assert rank_agreement(scores[order], reference[order], 2) == pytest.approx(first)
+    assert first[-1] == pytest.approx(0.75)

@@ -17,13 +17,13 @@ Start with [the method](documents/METHOD.md) and [the experiment guide](document
 
 - `scripts/run_all.sh` runs sanity checks and Experiments 1–5 on HSSD. `exp6.py` writes Experiment 7 and reads the earlier caches. Experiment 8 builds its own procedural rooms and has separate tuning and evaluation stages.
 - `exp9_trajectory.py` evaluates generated paths in procedural rooms from `synth_scene.py`. Scene numbers are deterministic seeds. Optimization fits each frame independently and scores the starting and final cameras. Use `--preview` to save a GIF and midpoint PNG with RGB views and instance masks. The Kaggle workflow is in `camera_focus_kaggle.ipynb`.
-- `run_benchmark.py` and `camera_eval_kaggle.ipynb` run the configurable evaluation framework in `eval_framework/` and `experiments/`. The InteriorGS adapter supports pre-rendered pairs when a dataset root is configured. Live InteriorGS rendering requires a custom renderer.
+- `run_benchmark.py` and `run_kaggle.ipynb` run the configurable evaluation framework in `eval_framework/` and `experiments/`. InteriorGS supports exported pairs and native Gaussian rendering with CUDA, gsplat and gsply. Native scenes provide depth and RGB; exact instance-mask evaluation requires aligned exported masks. The notebook archives numerical and visual results.
 - Use a fresh output directory for new runs and record the resolved configuration alongside the results. Bump `LOSS_VERSION` in `config.py` when changing a shared loss formula. Keep generated outputs, caches, and Kaggle bundles out of source commits unless the user explicitly requests them.
 
 ## Verification
 
 - Run the repository tests with `python3 -m pytest -q tests`. The mask metrics and framework tests can run on CPU. When collecting the Kaggle source copy too, use `python3 -m pytest -q --import-mode=importlib` to handle the duplicate test filename.
-- Rendering and camera optimization require CUDA with compatible PyTorch and PyTorch3D builds. For changes to the optimization workflow, verify the corresponding entry point with optimization enabled. Report whether verification used a GPU run, a CPU test, or saved output.
+- Live mesh rendering requires CUDA with compatible PyTorch and PyTorch3D builds. The camera-loss optimizer and mock-renderer tests also run on CPU. For changes to the optimization workflow, verify the corresponding entry point with optimization enabled. Report whether verification used a GPU run, a CPU test, or saved output.
 
 ## Git workflow
 

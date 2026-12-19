@@ -5,7 +5,11 @@ __pycache__/
 # generated qualitative material (publish via Releases / Zenodo instead)
 results/exp5/gifs/
 results/exp5/gifs.zip
-# everything under results/ is ignored except the final paper artefacts
+# generated configurable benchmark runs
+/results/eval_*/
+/results/benchmark_*/
+/results/kaggle_*/
+# legacy experiment output
 exp5
 *.zip
 

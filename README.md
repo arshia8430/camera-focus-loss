@@ -23,10 +23,13 @@ Use `--out DIR` or `FOCUS_RESULTS` to choose an output directory. The saved repo
 
 ```bash
 python run_benchmark.py --config configs/kaggle_quick.yaml --out results/benchmark_smoke
+python run_benchmark.py --config configs/kaggle_all_metrics.yaml --out results/benchmark_all_metrics
 python run_benchmark.py --config configs/default.yaml --out results/benchmark_full
 python run_benchmark.py --config configs/multi_dataset.yaml --intergs-root /path/to/InteriorGS --out results/benchmark_multi
 ```
 
-Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
+Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, analyses, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
 
 [Run on Kaggle from VS Code](run_kaggle.ipynb) by connecting the notebook to Kaggle's Jupyter server. The notebook fetches a Git branch or commit and displays output from `run_benchmark.py`. After editing the source locally, publish the desired Git ref or sync the edited files into the remote checkout. See the [benchmark protocol and dataset formats](documents/EXPERIMENTS.md#configurable-benchmark) for setup and interpretation.
+
+The final Kaggle cell creates a downloadable ZIP and embeds numerical outputs in the saved notebook. After saving the notebook in VS Code, extract the numerical results with `python scripts/extract_kaggle_results.py run_kaggle.ipynb results/kaggle_run`.

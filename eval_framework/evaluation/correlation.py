@@ -65,11 +65,11 @@ def _oriented_series(df: pd.DataFrame, metric_specs: Dict[str, object]) -> Dict[
             vals = df[err_col].to_numpy(dtype=np.float64)
             if np.isfinite(vals).any():
                 oriented[label] = -vals
-    for column in ("depth_alignment", "surface_overlap", "instance_miou"):
+    for column in ("depth_alignment", "surface_overlap", "instance_miou", "depth_correspondence_error"):
         if column in df:
             values = df[column].to_numpy(dtype=np.float64)
             if np.isfinite(values).any():
-                oriented[column] = values
+                oriented[column] = -values if column == "depth_correspondence_error" else values
     return oriented
 
 
@@ -122,6 +122,8 @@ def compute_ranking_table(
     for column, title in (("depth_alignment", "Depth-aligned surface"), ("surface_overlap", "Shared visible surface")):
         if column in df and df[column].notna().any():
             references.append((title, column, df[column].to_numpy(dtype=float)))
+    if "depth_correspondence_error" in oriented:
+        references.append(("Depth correspondence (-error)", "depth_correspondence_error", oriented["depth_correspondence_error"]))
 
     rows = []
     scenes = df["scene"].unique().tolist() if "scene" in df.columns else [None]

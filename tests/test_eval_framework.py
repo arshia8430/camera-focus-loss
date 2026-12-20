@@ -143,7 +143,8 @@ class _MockAdapter(BaseDatasetAdapter):
 
 
 def test_config_files_load_and_roundtrip(tmp_path: Path):
-    for rel in ("configs/default.yaml", "configs/kaggle_quick.yaml", "configs/multi_dataset.yaml", "configs/kaggle_all_metrics.yaml"):
+    for rel in ("configs/default.yaml", "configs/kaggle_quick.yaml", "configs/multi_dataset.yaml", "configs/kaggle_all_metrics.yaml",
+                "configs/kaggle_comprehensive.yaml", "configs/interiorgs_exported.yaml"):
         cfg = load_config(rel)
         assert cfg.datasets
         assert cfg.metrics.geometric
@@ -423,9 +424,21 @@ def test_tied_separability_is_invariant_to_pair_order():
         assert compute_pr_auc(labels[order], scores[order]) == pytest.approx(0.5)
 
 
-def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
+def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monkeypatch):
     torch = pytest.importorskip("torch")
     from dataclasses import replace
+    from types import SimpleNamespace
+    from eval_framework.metrics import perceptual
+
+    class MockLPIPS(torch.nn.Module):
+        def __init__(self, net):
+            super().__init__()
+
+        def forward(self, candidate, target):
+            return (candidate - target).square().mean((1, 2, 3), keepdim=True)
+
+    monkeypatch.setitem(sys.modules, "lpips", SimpleNamespace(LPIPS=MockLPIPS))
+    monkeypatch.setattr(perceptual, "_MODEL_CACHE", {})
 
     class DifferentiableMock(_MockSceneHandle):
         def render_rgb(self, cam):
@@ -455,15 +468,16 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
     options = DatasetOptions(scenes=[1, 2], n_pairs_per_scene=8, perturbation_scales=[0.1, 0.3])
     cfg = EvalConfig(image_size=32, output_dir=str(tmp_path), datasets=["mock_synth"],
                      dataset_options={"mock_synth": options})
-    cfg.metrics.geometric = ["Hard", "Soft", "SoftGrid", "P-MSE"]
-    cfg.metrics.image = ["MSE", "SSIM"]
-    cfg.metrics.perceptual = []
+    cfg.metrics.image = ["MSE", "PSNR", "SSIM", "MS-SSIM"]
+    cfg.metrics.perceptual = ["LPIPS"]
     cfg.metrics.region = ["IoU"]
     cfg.evaluation.max_samples = 12
     cfg.evaluation.sensitivity.enabled = False
-    cfg.optimization.metrics = ["Hard", "Soft", "SoftGrid", "P-MSE", "MSE", "IoU"]
+    objectives = [*cfg.metrics.geometric, *cfg.metrics.image, "MSE-Pyramid", "LPIPS"]
+    cfg.optimization.metrics = [*objectives, "IoU"]
     cfg.optimization.allow_differentiable_image = True
-    cfg.optimization.max_samples = 4
+    cfg.optimization.max_samples = 6
+    cfg.optimization.gradient_checks = True
     cfg.optimization.steps = 49
     cfg.optimization.snap_every = 20
     cfg.visualization.num_samples = 1
@@ -472,7 +486,7 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
     assert dataset["optimization_status"] == "partial"
     assert dataset["n_pairs"] == 12
     methods = {r["optimizer"]: r["status"] for r in dataset["optimizer_statuses"]}
-    assert methods == dict(Hard="ok", Soft="ok", SoftGrid="ok", **{"P-MSE": "ok", "MSE": "ok", "IoU": "unsupported_optimizer"})
+    assert methods == {**dict.fromkeys(objectives, "ok"), "IoU": "unsupported_optimizer"}
     root = tmp_path / "mock_synth"
     pairs = pd.read_csv(root / "pairs_metrics.csv")
     assert set(pairs["perturbation_scale"].round(3)) == {0.1, 0.3}
@@ -481,7 +495,8 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
     final = pd.read_csv(root / "optimization_final.csv")
     assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 20, 40, 49]
     assert final.groupby("optimizer")["sample_uid"].apply(frozenset).nunique() == 1
-    for label in ("Hard", "Soft", "SoftGrid", "P-MSE", "MSE"):
+    assert np.isfinite(final.objective_loss).all()
+    for label in ("Hard", "Soft", "SoftGrid", "P-MSE", "MSE", "MSE-Pyramid"):
         start = trace[(trace.optimizer == label) & (trace.step == 0)].objective_loss.mean()
         end = final[final.optimizer == label].objective_loss.mean()
         assert np.isfinite(end) and end < start
@@ -493,6 +508,16 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path):
     assert (root / "plots" / "optimization_curves.png").is_file()
     assert (root / "plots" / "optimization_objectives.png").is_file()
     assert (tmp_path / "cross_dataset_optimization.csv").is_file()
+    assert set(final.difficulty) == {"near", "medium", "far"}
+    assert final.groupby("optimizer").size().eq(6).all()
+    diagnostics = pd.read_csv(root / "optimization_gradient_checks.csv")
+    assert len(diagnostics) == 14 and diagnostics.status.eq("ok").all()
+    assert diagnostics.direction_agrees.any()
+    thresholds = pd.read_csv(root / "optimization_thresholds.csv")
+    assert set(thresholds.threshold_multiplier) == {0.5, 1.0, 2.0}
+    assert (root / "optimization_by_difficulty.csv").is_file()
+    assert (root / "optimization_paired_comparisons.csv").is_file()
+    assert (root / "metric_stage_coverage.csv").is_file()
 
 
 def test_differentiable_structural_scores_match_eval_metrics():
@@ -517,10 +542,13 @@ def test_depth_view_reference_identity_and_displacement():
     identical = depth_view_reference(camera, camera, depth, depth)
     assert identical["surface_overlap"][0] == pytest.approx(1.0)
     assert identical["depth_alignment"][0] == pytest.approx(1.0)
+    assert identical["depth_correspondence_error"][0] == pytest.approx(0.0, abs=1e-6)
     shifted = apply_translation_sweep(camera, 1.0, [0.5], "right")
     result = depth_view_reference(shifted, camera, depth, depth)
     assert 0.65 < result["surface_overlap"][0] < 0.85
     assert result["depth_alignment"][0] == 0.0
+    assert result["depth_correspondence_error"][0] > 0.0
+    assert result["depth_alignment_2pct"][0] <= result["depth_alignment"][0] <= result["depth_alignment_10pct"][0]
     mismatch = depth_view_reference(camera, camera, depth, depth + 1.0)
     assert mismatch["surface_overlap"][0] == 0.0
 
@@ -596,6 +624,19 @@ def test_learning_rate_tuning_uses_disjoint_held_out_scenes(tmp_path, monkeypatc
     assert seen == [2, 2]
     assert selected == {"Hard": 0.02} and status == "ok"
     assert table.selected.sum() == 1
+    cfg.optimization.tuning_loss_variants = {"Hard": ["Hard(zf=0.5)", "Hard(zf=1)"]}
+
+    def variants(bundles, metrics, config, dataset, cache, rates):
+        name, lr = next(iter(rates.items()))
+        return {"status": "ok", "final": pd.DataFrame({"scene": [2],
+                "pose_success": [name == "Hard(zf=0.5)" and lr == 0.02],
+                "normalized_pose_error": [1.0], "speed": [0.5]})}
+
+    monkeypatch.setattr(tuning, "run_optimization_benchmark", variants)
+    selected, table, status, detail = tuning.tune_learning_rates(TunableAdapter(options, 64), cfg, "mock_synth", [1], None)
+    assert selected == {"Hard": 0.02} and status == "ok"
+    assert detail["selected_loss_keys"] == {"Hard": "Hard(zf=0.5)"}
+    assert len(table) == 4 and table.selected.sum() == 1
     with pytest.raises(ValueError, match="overlap"):
         tuning.tune_learning_rates(TunableAdapter(options, 64), cfg, "mock_synth", [2], None)
 
@@ -631,3 +672,56 @@ def test_tied_rank_agreement_is_order_invariant():
     order = np.array([3, 2, 1, 0])
     assert rank_agreement(scores[order], reference[order], 2) == pytest.approx(first)
     assert first[-1] == pytest.approx(0.75)
+
+
+def test_boundary_stratification_selects_both_class_extremes():
+    from experiments.protocols import _balanced_reference_selection
+
+    labels = np.repeat([0, 1], 5)
+    rules = np.repeat("depth_alignment", len(labels))
+    margins = np.tile([0.01, 0.1, 0.2, 0.3, 0.8], 2)
+    chosen = _balanced_reference_selection(labels, rules, margins, 2, np.random.default_rng(42))
+    assert np.flatnonzero(chosen).tolist() == [0, 4, 5, 9]
+
+
+def test_dataset_specific_capabilities_and_stage_coverage(tmp_path):
+    options = DatasetOptions(scenes=[1, 2], n_pairs_per_scene=8, exclude_metrics=["IoU"],
+                             optimization_enabled=False, sensitivity_enabled=False, max_scenes=1)
+    cfg = EvalConfig(image_size=32, output_dir=str(tmp_path), datasets=["mock_synth"],
+                     dataset_options={"mock_synth": options})
+    cfg.metrics.geometric = cfg.metrics.perceptual = []
+    cfg.metrics.image = ["MSE"]
+    cfg.metrics.region = ["IoU"]
+    cfg.visualization.enabled = False
+    result = run_pipeline(cfg, dataset_adapters={"mock_synth": _MockAdapter(options, 32)})["datasets"]["mock_synth"]
+    assert result["n_scenes"] == 1
+    assert set(result["metric_statuses"]) == {"MSE"}
+    assert result["optimization_status"] == result["sensitivity_status"] == "disabled"
+    assert result["metric_stage_coverage"]["pairs"] == "ok"
+
+
+def test_pyramid_objective_has_finite_gradients():
+    torch = pytest.importorskip("torch")
+    from eval_framework.metrics.image import mse_pyramid_objective
+
+    target = torch.zeros(2, 3, 16, 16)
+    candidate = torch.ones_like(target, requires_grad=True)
+    loss = mse_pyramid_objective(candidate, target)
+    assert torch.allclose(loss, torch.ones(2))
+    gradient, = torch.autograd.grad(loss.sum(), candidate)
+    assert torch.isfinite(gradient).all() and (gradient > 0).all()
+    assert torch.equal(mse_pyramid_objective(target, target), torch.zeros(2))
+
+
+def test_strict_cli_rejects_missing_stage_scores(monkeypatch, tmp_path):
+    import run_benchmark
+
+    monkeypatch.setattr(sys, "argv", ["run_benchmark.py", "--config", "configs/kaggle_quick.yaml",
+                                      "--out", str(tmp_path), "--strict"])
+    monkeypatch.setattr(run_benchmark, "run_pipeline", lambda cfg: {"datasets": {"synth": {
+        "status": "ok", "optimization_status": "ok", "metric_statuses": {},
+        "metric_stage_coverage": {"pairs": "ok", "optimization": "partial"},
+    }}})
+    with pytest.raises(SystemExit) as exc:
+        run_benchmark.main()
+    assert exc.value.code == 1

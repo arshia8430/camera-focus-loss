@@ -11,6 +11,7 @@ from eval_framework.cache import CacheManager
 from eval_framework.config import EvalConfig
 from eval_framework.metrics.base import MetricContext
 from eval_framework.metrics.geometric import resolve_loss_key, camera_loss_in_metres
+from eval_framework.metrics.image import mse_pyramid_objective
 from eval_framework.metrics.perceptual import LPIPSMetric
 from eval_framework.registry import METRIC_REGISTRY
 from experiments.perturbations import cam_to_numpy
@@ -24,7 +25,7 @@ def _select_optimization_samples(
     """Select balanced representative samples across scenes for fair optimization comparison."""
     per_scene_lists = []
     eligible_scenes = sum(b["handle"].capabilities.optimization for b in scene_bundles.values())
-    two_or_more = max_samples is None or max_samples >= 2 * eligible_scenes
+    per_scene_budget = max_samples // eligible_scenes if max_samples is not None and eligible_scenes else None
     for scene_id, bundle in scene_bundles.items():
         sc = bundle["handle"]
         if not sc.capabilities.optimization:
@@ -37,20 +38,41 @@ def _select_optimization_samples(
             df_s["logf"].to_numpy() / 0.02,
         ])
         ordered = np.argsort(difficulty, kind="stable")
-        # Include both difficulty extremes when the budget allows two starts per scene.
-        positions = [0, len(ordered) - 1, len(ordered) // 2] if two_or_more else [len(ordered) // 2, 0, len(ordered) - 1]
+        # Cover the easy, medium and hard strata before filling finer quantiles.
+        # A two-start budget preserves both extremes; a single start uses the median.
+        positions = [0, len(ordered) // 2, len(ordered) - 1]
+        if per_scene_budget == 2:
+            positions = [0, len(ordered) - 1, len(ordered) // 2]
+        elif per_scene_budget is not None and per_scene_budget <= 1:
+            positions = [len(ordered) // 2, 0, len(ordered) - 1]
+        # Within each stratum, favor a different target anchor where possible.
+        anchors = df_s["anchor"].to_numpy() if "anchor" in df_s else np.zeros(len(ordered), dtype=int)
+        bins = np.array_split(np.arange(len(ordered)), 3)
+        used_anchors = set()
+        for i, position in enumerate(positions):
+            candidates = next((group for group in bins if position in group), np.array([position]))
+            candidates = candidates[np.argsort(np.abs(candidates - position), kind="stable")]
+            alternate = [p for p in candidates if anchors[ordered[p]] not in used_anchors]
+            if alternate:
+                positions[i] = alternate[0]
+            used_anchors.add(anchors[ordered[positions[i]]])
         for denominator in (4, 8, 16, 32, 64):
             if denominator > 2 * len(ordered):
                 break
             positions.extend(i * (len(ordered) - 1) // denominator for i in range(1, denominator, 2))
         order = list(dict.fromkeys([*positions, *range(len(ordered))]))
-        per_scene_lists.append((scene_id, sc, suite, df_s, ordered[order]))
+        strata = np.empty(len(ordered), dtype=object)
+        for label, indices in zip(("near", "medium", "far"), np.array_split(ordered, 3)):
+            strata[indices] = label
+        if len(ordered) == 2:
+            strata[ordered[-1]] = "far"
+        per_scene_lists.append((scene_id, sc, suite, df_s, ordered[order], strata, difficulty))
 
     selected = []
     pos = 0
     while per_scene_lists:
         progressed = False
-        for scene_id, sc, suite, df_s, indices in per_scene_lists:
+        for scene_id, sc, suite, df_s, indices, strata, difficulty in per_scene_lists:
             if pos < len(indices):
                 pick = indices[pos]
                 selected.append(
@@ -59,6 +81,10 @@ def _select_optimization_samples(
                         "handle": sc,
                         "sample_idx": int(pick),
                         "sample_uid": str(df_s.iloc[pick]["sample_uid"]),
+                        "difficulty": strata[pick],
+                        "selection_error": float(difficulty[pick]),
+                        "anchor": int(df_s.iloc[pick].get("anchor", 0)),
+                        "perturbation_scale": float(df_s.iloc[pick].get("perturbation_scale", np.nan)),
                         "target_cam": {k: v[pick : pick + 1] for k, v in suite["target_cam"].items()},
                         "initial_cam": {k: v[pick : pick + 1] for k, v in suite["candidate_cam"].items()},
                     }
@@ -79,6 +105,7 @@ def run_optimization_benchmark(
     dataset_name: str,
     cache: CacheManager,
     learning_rates: Optional[Dict[str, float]] = None,
+    selected_loss_keys: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run existing `optim.optimize` across selected losses and evaluate all metrics on recovered views."""
     opt_cfg = cfg.optimization
@@ -110,7 +137,10 @@ def run_optimization_benchmark(
     selected_metrics = {m.spec.name: m for m in eval_metrics}
     for req_name in dict.fromkeys(opt_cfg.metrics):
         canonical = METRIC_REGISTRY.resolve_name(req_name) if METRIC_REGISTRY.has(req_name) else req_name
-        loss_key = resolve_loss_key(canonical)
+        if canonical == "MSE-Pyramid" and opt_cfg.allow_differentiable_image:
+            active_losses.append((req_name, canonical, mse_pyramid_objective, True))
+            continue
+        loss_key = resolve_loss_key((selected_loss_keys or {}).get(req_name, canonical))
         if loss_key in LOSSES:
             active_losses.append((req_name, loss_key, LOSSES[loss_key][0], False))
             continue
@@ -150,6 +180,8 @@ def run_optimization_benchmark(
     traj_rows = []
     final_rows = []
     objective_rows = []
+    gradient_rows = []
+    threshold_rows = []
     visual_records: Dict[str, Dict[str, Any]] = {}
     need_rgb = cfg.visualization.enabled or any("rgb" in metric.spec.required_inputs for metric in eval_metrics)
     need_masks = cfg.visualization.enabled or any("masks" in metric.spec.required_inputs for metric in eval_metrics)
@@ -250,6 +282,10 @@ def run_optimization_benchmark(
                     "dataset": dataset_name,
                     "scene": [scene_id] * n_b,
                     "sample_uid": [s["sample_uid"] for s in sc_samples],
+                    "difficulty": [s["difficulty"] for s in sc_samples],
+                    "selection_error": [s["selection_error"] for s in sc_samples],
+                    "anchor": [s["anchor"] for s in sc_samples],
+                    "perturbation_scale": [s["perturbation_scale"] for s in sc_samples],
                     "optimizer": [opt_label] * n_b,
                     "step": [step] * n_b,
                     "view_valid": valid_mask,
@@ -299,6 +335,16 @@ def run_optimization_benchmark(
 
         target_rgb = None
         hard_target_rgb = None
+        if (opt_cfg.gradient_checks and sc.capabilities.differentiable_rgb
+                and any(rgb_loss for _, _, _, rgb_loss in active_losses)):
+            from eval_framework.optimization.diagnostics import check_rgb_camera_gradients
+
+            pick = min(range(len(sc_samples)), key=lambda index: sc_samples[index]["selection_error"])
+            gradient_rows.extend(check_rgb_camera_gradients(
+                sc, {key: value[pick:pick + 1] for key, value in i_cam.items()},
+                {key: value[pick:pick + 1] for key, value in t_cam.items()},
+                sc_samples[pick]["sample_uid"], opt_cfg.gradient_check_eps,
+            ))
         for opt_label, loss_key, objective, rgb_loss in active_losses:
             if loss_key == "Reproj-px" and pts is None:
                 skipped[opt_label].add("3D points unavailable")
@@ -308,8 +354,12 @@ def run_optimization_benchmark(
                     skipped[opt_label].add("Dataset has no differentiable RGB renderer")
                     continue
                 if target_rgb is None:
-                    with torch.no_grad():
-                        target_rgb = sc.render_optimization_rgb(t_cam)
+                    try:
+                        with torch.no_grad():
+                            target_rgb = sc.render_optimization_rgb(t_cam)
+                    except (RuntimeError, ValueError) as exc:
+                        skipped[opt_label].add(f"Target RGB rendering failed: {exc}")
+                        continue
 
                 def loss_fn(camera, target, ctx):
                     return objective(sc.render_optimization_rgb(camera), target_rgb)
@@ -345,24 +395,45 @@ def run_optimization_benchmark(
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             started = perf_counter()
-            rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
-                           translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
-                           acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks)
+            try:
+                rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
+                               translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
+                               acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks)
+            except (RuntimeError, ValueError) as exc:
+                skipped[opt_label].add(f"Scene {scene_id}: {type(exc).__name__}: {exc}")
+                continue
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             elapsed = perf_counter() - started
             conv = metrics_from_record(rec)
-            completed[opt_label] += 1
             objectives = torch.stack(objective_trace).cpu().numpy()
             acceptance = (torch.stack(acceptance_trace).cpu().numpy() if acceptance_trace
                           else np.full_like(objectives, np.nan))
+            if np.isfinite(objectives).all() and (guard is None or np.isfinite(acceptance).all()):
+                completed[opt_label] += 1
+            else:
+                skipped[opt_label].add(f"Scene {scene_id}: nonfinite objective or acceptance scores")
             objective_rows.append(pd.DataFrame({
                 "dataset": dataset_name, "scene": scene_id, "optimizer": opt_label,
+                "loss_key": loss_key,
                 "sample_uid": np.tile([s["sample_uid"] for s in sc_samples], opt_cfg.steps + 1),
                 "step": np.repeat(np.arange(opt_cfg.steps + 1), len(sc_samples)),
                 "objective_loss": objectives.ravel(),
                 "acceptance_loss": acceptance.ravel(),
+                "rot_deg": (rec[:, 0] * ROT_T).cpu().numpy().ravel(),
+                "trans_m": (rec[:, 1] * thr_t[None] / sc.unit).cpu().numpy().ravel(),
+                "logf": (rec[:, 2] * LOGF_T).cpu().numpy().ravel(),
             }))
+            for multiplier in opt_cfg.pose_threshold_multipliers:
+                scaled = metrics_from_record(rec / multiplier)
+                threshold_rows.append(pd.DataFrame({
+                    "scene": scene_id, "optimizer": opt_label, "loss_key": loss_key,
+                    "sample_uid": [sample["sample_uid"] for sample in sc_samples],
+                    "threshold_multiplier": multiplier,
+                    "pose_success": scaled["succ_final"].cpu().numpy(),
+                    "initial_pose_success": (rec[0].max(dim=0).values < multiplier).cpu().numpy(),
+                    "ttc": scaled["ttc"].cpu().numpy(), "speed": scaled["speed"].cpu().numpy(),
+                }))
             for step_idx, snap_cam in zip(snap_steps, snaps, strict=True):
                 if step_idx == 0:
                     df_step = df_init.copy()
@@ -375,6 +446,7 @@ def run_optimization_benchmark(
                 df_step["objective_loss"] = objectives[step_idx]
                 df_step["acceptance_loss"] = acceptance[step_idx]
                 df_step["learning_rate"] = lr
+                df_step["loss_key"] = loss_key
                 df_step["image_guard"] = guard is not None
                 traj_rows.append(df_step)
 
@@ -400,6 +472,9 @@ def run_optimization_benchmark(
             df_fin["speed90"] = conv["speed90"].detach().cpu().numpy()
             df_fin["first_hit_speed"] = conv["speed_hit"].detach().cpu().numpy()
             df_fin["pose_success"] = conv["succ_final"].detach().cpu().numpy()
+            df_fin["initial_pose_success"] = df_init["pose_success"].to_numpy()
+            df_fin["newly_recovered"] = (df_fin["pose_success"] == 1) & (df_fin["initial_pose_success"] == 0)
+            df_fin["lost_initial_success"] = (df_fin["pose_success"] == 0) & (df_fin["initial_pose_success"] == 1)
             df_fin["batch_time_s"] = elapsed
             df_fin["batch_size"] = len(sc_samples)
             df_fin["normalized_pose_error"] = conv["comp_final"].detach().cpu().numpy()
@@ -434,5 +509,8 @@ def run_optimization_benchmark(
         "trajectory": df_traj,
         "final": df_final,
         "objective_trace": pd.concat(objective_rows, ignore_index=True) if objective_rows else pd.DataFrame(),
+        "gradient_checks": pd.DataFrame(gradient_rows),
+        "gradient_checks_requested": opt_cfg.gradient_checks and any(rgb_loss for _, _, _, rgb_loss in active_losses),
+        "threshold_sensitivity": pd.concat(threshold_rows, ignore_index=True) if threshold_rows else pd.DataFrame(),
         "visual_records": visual_records,
     }

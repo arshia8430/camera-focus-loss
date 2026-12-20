@@ -284,24 +284,35 @@ class ClipstralMetric(_CosineEmbeddingMetric):
         # as the documented CPU path, avoiding unsupported BF16 kernels.
         native_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
         dtype = torch.bfloat16 if native_bf16 and torch.cuda.is_bf16_supported() else torch.float32
+        # On older GPUs the full FP32 model occupies nearly 5 GB. Move its
+        # weights off the accelerator between calls so mesh optimization can run.
+        offload = device.type == "cuda" and dtype == torch.float32
         self.cache_checkpoint = f"{self.checkpoint}@{self.revision}:{self.image_size}:keep_ratio:{dtype}"
         key = f"clipstral::{self.cache_checkpoint}::{device}"
         if key not in _MODEL_CACHE:
             options = {"revision": self.revision, "trust_remote_code": True}
             processor = AutoImageProcessor.from_pretrained(self.checkpoint, size=self.image_size, **options)
-            model = AutoModel.from_pretrained(self.checkpoint, dtype=dtype, **options).eval().to(device)
+            model = AutoModel.from_pretrained(self.checkpoint, dtype=dtype, **options).eval()
+            if not offload:
+                model.to(device)
             _MODEL_CACHE[key] = processor, model
         processor, model = _MODEL_CACHE[key]
 
         @torch.inference_mode()
         def encode(rgb):
             batches = []
-            for start in range(0, len(rgb), 4):
-                images = [Image.fromarray(img) for img in rgb[start:start + 4]]
-                pixels = processor(images)["pixel_values"]
-                pixels = [image.to(device=device, dtype=dtype) for image in pixels]
-                features = model.get_image_features(pixels)
-                batches.append(features.float().cpu().numpy())
+            try:
+                if offload:
+                    model.to(device)
+                for start in range(0, len(rgb), 4):
+                    images = [Image.fromarray(img) for img in rgb[start:start + 4]]
+                    pixels = processor(images)["pixel_values"]
+                    pixels = [image.to(device=device, dtype=dtype) for image in pixels]
+                    features = model.get_image_features(pixels)
+                    batches.append(features.float().cpu().numpy())
+            finally:
+                if offload:
+                    model.to("cpu")
             return np.concatenate(batches, axis=0)
 
         return encode, "ok"

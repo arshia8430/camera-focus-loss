@@ -6,10 +6,10 @@ datasets: [synth]
 dataset_options:
   synth:
     scenes: [10, 11]
-    n_pairs_per_scene: 8
+    n_pairs_per_scene: 12
     perturbation_scales: [0.02, 0.08, 0.4, 1.0]
 evaluation:
-  max_samples: 12
+  max_samples: 24
   sensitivity:
     n_anchors_per_scene: 1
     trans_steps_m: [0.1, 0.5]
@@ -20,10 +20,11 @@ evaluation:
     pairs_per_class_per_scene: 2
 optimization:
   enabled: true
-  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error, MSE, PSNR, SSIM, MS-SSIM, LPIPS]
+  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error, MSE, MSE-Pyramid, PSNR, SSIM, MS-SSIM, LPIPS]
   allow_differentiable_image: true
-  max_samples: 2
-  steps: 20
-  snap_every: 10
+  max_samples: 6
+  steps: 60
+  snap_every: 20
+  gradient_checks: true
 visualization:
   num_samples: 2

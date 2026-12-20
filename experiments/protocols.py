@@ -109,7 +109,10 @@ def evaluate_metric_suite(
     n = len(ctx.target_cam["t"]) if ctx.target_cam is not None else len(ctx.target_rgb)
 
     for metric in metrics:
-        res: MetricResult = metric.evaluate(ctx)
+        try:
+            res: MetricResult = metric.evaluate(ctx)
+        except (RuntimeError, ValueError, ImportError, OSError) as exc:
+            res = MetricResult(None, status="unavailable", reason=f"{type(exc).__name__}: {exc}")
         statuses[metric.spec.name] = {
             "category": metric.spec.category,
             "higher_is_better": str(metric.spec.higher_is_better),
@@ -155,7 +158,7 @@ def run_paired_protocol(
                 break
         try:
             suite = build_pair_suite(sc, rng, pair_limit, ds_opts.perturbation_scales, ds_opts.n_anchors_per_scene)
-        except (ValueError, OSError) as exc:
+        except (ValueError, OSError, RuntimeError) as exc:
             scene_bundles[sc.scene_id] = {"error": str(exc)}
             sc.release()
             continue
@@ -238,6 +241,43 @@ def run_paired_protocol(
     return df_all, overall_statuses, scene_bundles
 
 
+def _reference_margin(labels, rules, pose, references, sep):
+    """Distance from the applicable class boundary, in its reference units."""
+    margin = np.full(len(labels), np.nan)
+    for key, positive, negative in (("instance_miou", sep.positive_miou_min, sep.negative_miou_max),
+                                    ("depth_alignment", sep.positive_depth_alignment_min, sep.negative_depth_alignment_max)):
+        if key not in references:
+            continue
+        applicable = np.char.startswith(rules.astype(str), key)
+        margin[applicable & (labels == 1)] = references[key][applicable & (labels == 1)] - positive
+        margin[applicable & (labels == 0)] = negative - references[key][applicable & (labels == 0)]
+    pose_rule = np.char.startswith(rules.astype(str), "pose_fallback")
+    errors = np.stack([pose["rot_deg"], pose["trans_m"], pose["logf"]], axis=1)
+    positive = np.maximum([sep.positive_rot_deg_max, sep.positive_trans_m_max, sep.positive_logf_max], 1e-12)
+    negative = np.maximum([sep.negative_rot_deg_min, sep.negative_trans_m_min, sep.negative_logf_min], 1e-12)
+    yes, no = pose_rule & (labels == 1), pose_rule & (labels == 0)
+    margin[yes] = 1 - (errors[yes] / positive).max(axis=1)
+    margin[no] = (errors[no] / negative).max(axis=1) - 1
+    return margin
+
+
+def _balanced_reference_selection(labels, rules, margin, quota, rng, stratified=True):
+    """Select class-balanced examples, alternating boundary and extreme scores."""
+    selected = np.zeros(len(labels), dtype=bool)
+    for rule in np.unique(rules):
+        for label in (0, 1):
+            eligible = rng.permutation(np.flatnonzero((rules == rule) & (labels == label)))
+            if stratified and len(eligible) and np.isfinite(margin[eligible]).all():
+                ordered = eligible[np.argsort(margin[eligible], kind="stable")]
+                # Alternating ends guarantees both difficult and clear-cut examples.
+                interleaved = np.stack([ordered[:len(ordered) // 2], ordered[::-1][:len(ordered) // 2]], axis=1).ravel()
+                if len(ordered) % 2:
+                    interleaved = np.r_[interleaved, ordered[len(ordered) // 2]]
+                eligible = interleaved
+            selected[eligible[:quota]] = True
+    return selected
+
+
 def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
     """Build a dedicated reference-balanced test set without changing the paired ranking sample."""
     sep = cfg.evaluation.separability
@@ -259,11 +299,8 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
             pose = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
             references = _view_references(sc, suite, suite)
             labels, rules = _reference_labels(suite, pose, references, sep)
-            selected = np.zeros(len(labels), dtype=bool)
-            for rule in np.unique(rules):
-                for label in (0, 1):
-                    eligible = np.flatnonzero((rules == rule) & (labels == label))
-                    selected[rng.permutation(eligible)[:sep.pairs_per_class_per_scene]] = True
+            margin = _reference_margin(labels, rules, pose, references, sep)
+            selected = _balanced_reference_selection(labels, rules, margin, sep.pairs_per_class_per_scene, rng, sep.stratified)
             coverage[str(sid)] = {"source": "exported_pairs", "positive": int((labels[selected] == 1).sum()),
                                   "negative": int((labels[selected] == 0).sum()),
                                   "excluded": int((labels == -1).sum()), "proposed": len(labels),
@@ -280,6 +317,7 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                     "sample_uid": [f"{dataset_name}_s{sid}_sep_{i:03d}" for i in np.flatnonzero(selected)],
                     "perturbation_scale": suite["scales"][selected],
                     "separability_label": labels[selected], "separability_rule": rules[selected],
+                    "reference_margin": margin[selected],
                     **{key: value[selected] for key, value in {**pose, **references}.items()}, **values,
                 }))
             sc.release()
@@ -293,10 +331,12 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
         quota = sep.pairs_per_class_per_scene
         counts = {0: 0, 1: 0}
         proposed, rejected, excluded = 0, 0, 0
+        proposal_anchors = 0
         accepted = []
         seen = set()
         for trial in range(sep.proposal_rounds):
-            if min(counts.values()) >= quota:
+            pool_quota = quota * (2 if sep.stratified else 1)
+            if min(counts.values()) >= pool_quota and proposal_anchors >= min(sep.min_proposal_anchors, sep.proposal_rounds):
                 break
             try:
                 gt = sc.sample_gt(rng)
@@ -304,15 +344,18 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                 coverage.setdefault(str(sid), {})["last_anchor_error"] = str(exc)
                 continue
             target_parts, cand_parts, scales_parts = [], [], []
-            for label, levels in ((1, [0.01, 0.02, 0.04, 0.08]), (0, [0.6, 1.0, 1.3, 1.6])):
-                remaining = quota - counts[label]
+            levels_by_class = ((1, [0.01, 0.04, 0.08, 0.12, 0.2, 0.3]),
+                               (0, [0.1, 0.2, 0.35, 0.6, 1.0, 1.6])) if sep.stratified else (
+                                   (1, [0.01, 0.02, 0.04, 0.08]), (0, [0.6, 1.0, 1.3, 1.6]))
+            for label, levels in levels_by_class:
+                remaining = max(quota, pool_quota - counts[label]) if sep.stratified else quota - counts[label]
                 if remaining <= 0:
                     continue
                 scales = np.resize(levels, max(8, remaining * 3)).astype(np.float32)
                 # Large rotations around a safe eye make it possible to sample different views
                 # even when large translations would leave the room.
                 if label == 0 and trial % 2:
-                    angles = rng.choice([-1, 1], len(scales)) * rng.uniform(45, 170, len(scales))
+                    angles = rng.choice([-1, 1], len(scales)) * rng.uniform(10 if sep.stratified else 45, 170, len(scales))
                     cand = apply_rotation_sweep(gt, angles, "yaw")
                     scales = np.full(len(scales), np.nan, dtype=np.float32)
                 elif label == 1:
@@ -330,6 +373,7 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                 scales_parts.append(scales[valid])
             if not cand_parts:
                 continue
+            proposal_anchors += 1
             suite = {"target_cam": _concat_cams(target_parts), "candidate_cam": _concat_cams(cand_parts),
                      "scales": np.concatenate(scales_parts)}
             views = _render_and_cache_views(sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
@@ -339,10 +383,11 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
             pose = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
             labels, rules = _reference_labels(suite, pose, references, scene_sep)
             excluded += int((labels == -1).sum())
+            margin = _reference_margin(labels, rules, pose, references, scene_sep)
             mask = np.zeros(len(labels), dtype=bool)
             cameras_np = {role: cam_to_numpy(suite[role]) for role in ("target_cam", "candidate_cam")}
             for i, label in enumerate(labels):
-                if label < 0 or counts[label] >= quota:
+                if label < 0 or (not sep.stratified and counts[label] >= quota):
                     continue
                 key = fingerprint_array_dict({
                     **{f"t_{k}": v[i] for k, v in cameras_np["target_cam"].items()},
@@ -358,35 +403,43 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                     "target_cam": _index_cam(suite["target_cam"], mask),
                     "candidate_cam": _index_cam(suite["candidate_cam"], mask),
                     "label": labels[mask], "rule": rules[mask], "scale": suite["scales"][mask],
-                    "references": {key: value[mask] for key, value in references.items()},
+                    "margin": margin[mask], "anchor": np.full(int(mask.sum()), trial),
                 })
         coverage[str(sid)] = {**coverage.get(str(sid), {}), "source": "balanced_live",
                               "positive": counts[1], "negative": counts[0],
                               "requested_per_class": quota, "proposed": proposed,
                               "reference": scene_sep.reference,
+                              "n_proposal_anchors": proposal_anchors,
                               "invalid_proposals": rejected, "intermediate_proposals": excluded}
         if accepted:
-            t = _concat_cams([a["target_cam"] for a in accepted])
-            c = _concat_cams([a["candidate_cam"] for a in accepted])
+            labels = np.concatenate([a["label"] for a in accepted])
+            rules = np.concatenate([a["rule"] for a in accepted])
+            margins = np.concatenate([a["margin"] for a in accepted])
+            chosen = _balanced_reference_selection(labels, rules, margins, quota, rng, sep.stratified)
+            coverage[str(sid)].update(candidate_positive=counts[1], candidate_negative=counts[0],
+                                      positive=int((labels[chosen] == 1).sum()), negative=int((labels[chosen] == 0).sum()))
+            coverage[str(sid)]["n_selected_anchors"] = int(np.unique(np.concatenate([a["anchor"] for a in accepted])[chosen]).size)
+            t = _index_cam(_concat_cams([a["target_cam"] for a in accepted]), chosen)
+            c = _index_cam(_concat_cams([a["candidate_cam"] for a in accepted]), chosen)
             views = _render_and_cache_views(sc, t, c, cache, cfg.image_size,
                                             need_rgb=any("rgb" in m.spec.required_inputs for m in metrics),
-                                            need_masks=any("masks" in m.spec.required_inputs for m in metrics))
+                                            need_masks=sc.capabilities.instance_masks, need_depth=sc.capabilities.depth)
             ctx = MetricContext(dataset_name, sid, target_cam=t, candidate_cam=c,
                                 target_rgb=views["target_rgb"], candidate_rgb=views["candidate_rgb"],
                                 target_masks=views["target_masks"], candidate_masks=views["candidate_masks"],
                                 pts=sc.points_3d(512), cache=cache, tag="separability", extra={"unit": sc.unit})
             values, _ = evaluate_metric_suite(metrics, ctx)
             pose = compute_pose_errors_np(c, t, unit=sc.unit)
+            references = _view_references(sc, {"target_cam": t, "candidate_cam": c}, views)
             frame = pd.DataFrame({
                 "dataset": dataset_name, "scene": sid,
                 "sample_uid": [f"{dataset_name}_s{sid}_sep_{i:03d}" for i in range(len(pose["rot_deg"]))],
-                "perturbation_scale": np.concatenate([a["scale"] for a in accepted]),
-                "separability_label": np.concatenate([a["label"] for a in accepted]),
-                "separability_rule": np.concatenate([a["rule"] for a in accepted]),
-                **pose, **values,
-                **{key: np.concatenate([a["references"].get(key, np.full(len(a["label"]), np.nan))
-                                        for a in accepted])
-                   for key in ("instance_miou", "surface_overlap", "depth_alignment")},
+                "perturbation_scale": np.concatenate([a["scale"] for a in accepted])[chosen],
+                "separability_label": labels[chosen],
+                "separability_rule": rules[chosen],
+                "reference_margin": margins[chosen],
+                "proposal_anchor": np.concatenate([a["anchor"] for a in accepted])[chosen],
+                **pose, **values, **references,
             })
             rows.append(frame)
         sc.release()
@@ -426,7 +479,8 @@ def run_sensitivity_protocol(
             continue
         views = _render_and_cache_views(
             sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
-            need_rgb=need_rgb, need_masks=need_masks,
+            need_rgb=need_rgb, need_masks=need_masks or sc.capabilities.instance_masks,
+            need_depth=sc.capabilities.depth,
         )
         pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
         ctx = MetricContext(
@@ -452,6 +506,8 @@ def run_sensitivity_protocol(
         df_s["logf"] = pose_err["logf"]
         for m_name, vals in metric_vals.items():
             df_s[m_name] = vals
+        for name, vals in _view_references(sc, suite, views).items():
+            df_s[name] = vals
         rows.append(df_s)
         sc.release()
 

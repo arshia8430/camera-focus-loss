@@ -40,6 +40,10 @@ def main() -> None:
         for options in cfg.dataset_options.values():
             options.n_anchors_per_scene = 1
             options.scenes = options.scenes[:2]
+            options.max_scenes = min(options.max_scenes or 2, 2)
+            options.tune_learning_rates = False
+            if options.optimization_max_samples is not None:
+                options.optimization_max_samples = min(options.optimization_max_samples, 3)
         cfg.optimization.tune_learning_rates = False
         cfg.optimization.max_samples = min(cfg.optimization.max_samples or 3, 3)
         cfg.optimization.steps = min(cfg.optimization.steps, 30)
@@ -60,6 +64,8 @@ def main() -> None:
         or any(m["status"] != "ok" for m in ds.get("metric_statuses", {}).values())
         or ds.get("optimization_status") not in {"ok", "disabled"}
         or any(o["status"] != "ok" for o in ds.get("optimizer_statuses", []))
+        or any(status != "ok" for status in ds.get("metric_stage_coverage", {}).values())
+        or ds.get("gradient_check_status", "disabled") not in {"ok", "disabled", "inapplicable"}
         or any(ds.get(stage) not in {"ok", "disabled"}
                for stage in ("correlation_status", "sensitivity_status", "separability_status", "tuning_status")
                if stage in ds)

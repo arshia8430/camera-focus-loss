@@ -65,6 +65,21 @@ def compute_mse(cand_rgb: np.ndarray, tgt_rgb: np.ndarray) -> np.ndarray:
     return np.mean((a - b) ** 2, axis=(1, 2, 3))
 
 
+def mse_pyramid_objective(candidate, target):
+    """Average photometric errors across full and progressively coarser images."""
+    import torch
+    import torch.nn.functional as F
+
+    losses = [(candidate - target).square().mean((1, 2, 3))]
+    for _ in range(3):
+        if min(candidate.shape[-2:]) < 2:
+            break
+        candidate = F.avg_pool2d(candidate, 2)
+        target = F.avg_pool2d(target, 2)
+        losses.append((candidate - target).square().mean((1, 2, 3)))
+    return torch.stack(losses).mean(dim=0)
+
+
 def compute_psnr(cand_rgb: np.ndarray, tgt_rgb: np.ndarray, max_db: float = 100.0) -> np.ndarray:
     mse = compute_mse(cand_rgb, tgt_rgb)
     with np.errstate(divide="ignore"):
@@ -133,8 +148,12 @@ def _structural_rgb(candidate, target, multiscale=False):
         mean = value.mean((1, 2, 3))
         if not multiscale:
             return mean
-        # Clamp before a fractional power to keep gradients finite when contrast is nonpositive.
-        score = score * mean.clamp_min(1e-8).pow(weight / sum(weights))
+        # Match the evaluation metric's zero score for nonpositive contrast,
+        # while avoiding undefined gradients of a fractional power at zero.
+        positive = mean > 0
+        safe_mean = torch.where(positive, mean, torch.ones_like(mean))
+        term = torch.where(positive, safe_mean.pow(weight / sum(weights)), torch.zeros_like(mean))
+        score = score * term
         if not last:
             candidate, target = F.avg_pool2d(x, 2), F.avg_pool2d(y, 2)
     return score

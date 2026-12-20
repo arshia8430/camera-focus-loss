@@ -1,0 +1,22 @@
+# Static, annotated pairs. Set --intergs-root to the exported dataset.
+seed: 0
+image_size: 224
+output_dir: results/eval_interiorgs_exported
+datasets: [intergs]
+dataset_options:
+  intergs:
+    root: null
+    mode: prerendered
+    scenes: []
+    max_scenes: 3
+    n_pairs_per_scene: 32
+evaluation:
+  separability:
+    reference: auto
+    pairs_per_class_per_scene: 6
+  sensitivity:
+    enabled: false
+optimization:
+  enabled: false
+visualization:
+  num_samples: 3

@@ -17,6 +17,13 @@ class DatasetOptions:
     n_anchors_per_scene: int = 1
     perturbation_scales: List[float] = field(default_factory=lambda: [0.15, 0.35, 0.65, 1.0])
     tuning_scenes: List[int | str] = field(default_factory=list)
+    max_scenes: Optional[int] = None
+    exclude_metrics: List[str] = field(default_factory=list)
+    optimization_metrics: Optional[List[str]] = None
+    optimization_max_samples: Optional[int] = None
+    optimization_enabled: Optional[bool] = None
+    sensitivity_enabled: Optional[bool] = None
+    tune_learning_rates: Optional[bool] = None
     # Optional path / mode overrides for external datasets (e.g. InteriorGS).
     root: Optional[str] = None
     mode: str = "auto"  # "auto" | "prerendered" | "live"
@@ -83,6 +90,9 @@ class SeparabilityConfig:
     reference: str = "auto"  # auto, instance_miou, depth_alignment, pose, reference_labels
     pairs_per_class_per_scene: int = 4
     proposal_rounds: int = 5
+    # Sample both class extremes and candidates nearest the reference cutoffs.
+    stratified: bool = True
+    min_proposal_anchors: int = 2
     positive_miou_min: float = 0.35
     negative_miou_max: float = 0.10
     # Fallback geometric criteria when instance masks are unavailable on a dataset.
@@ -123,11 +133,15 @@ class OptimizationConfig:
     image_lr: float = 0.005
     guard_image_objective: bool = True
     image_backtracks: int = 3
+    gradient_checks: bool = False
+    gradient_check_eps: float = 0.001
+    pose_threshold_multipliers: List[float] = field(default_factory=lambda: [0.5, 1.0, 2.0])
     tune_learning_rates: bool = False
     tuning_rates: List[float] = field(default_factory=lambda: [0.005, 0.02, 0.05])
     image_tuning_rates: List[float] = field(default_factory=lambda: [0.001, 0.005, 0.01])
     tuning_max_samples: int = 6
     tuning_steps: int = 100
+    tuning_loss_variants: Dict[str, List[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -185,6 +199,7 @@ class EvalConfig:
             "visualization.dpi": vis.dpi,
             "separability.pairs_per_class_per_scene": ev.separability.pairs_per_class_per_scene,
             "separability.proposal_rounds": ev.separability.proposal_rounds,
+            "separability.min_proposal_anchors": ev.separability.min_proposal_anchors,
             "optimization.image_backtracks": opt.image_backtracks,
             "optimization.tuning_max_samples": opt.tuning_max_samples,
             "optimization.tuning_steps": opt.tuning_steps,
@@ -196,11 +211,18 @@ class EvalConfig:
                 raise ValueError(f"{field_name} must be a positive integer")
         if not math.isfinite(opt.lr) or opt.lr <= 0:
             raise ValueError("optimization.lr must be finite and positive")
+        if not math.isfinite(opt.gradient_check_eps) or opt.gradient_check_eps <= 0:
+            raise ValueError("gradient_check_eps must be finite and positive")
+        if (not opt.pose_threshold_multipliers or any(not math.isfinite(x) or x <= 0 for x in opt.pose_threshold_multipliers)
+                or len(set(opt.pose_threshold_multipliers)) != len(opt.pose_threshold_multipliers)):
+            raise ValueError("pose_threshold_multipliers must contain distinct positive finite values")
         for rate in [opt.image_lr, *opt.tuning_rates, *opt.image_tuning_rates]:
             if not math.isfinite(rate) or rate <= 0:
                 raise ValueError("Optimization learning rates must be finite and positive")
         if opt.tune_learning_rates and (not opt.tuning_rates or not opt.image_tuning_rates):
             raise ValueError("Learning-rate tuning requires nonempty rate grids")
+        if any(not names or len(names) != len(set(names)) for names in opt.tuning_loss_variants.values()):
+            raise ValueError("Each loss tuning family must contain distinct candidate objectives")
         if vis.num_samples < 0 or ev.sensitivity.n_anchors_per_scene < 0:
             raise ValueError("Visualization and sensitivity sample counts must be nonnegative")
         if any(not math.isfinite(x) or x <= 0 for x in ev.sensitivity.focal_ratios):
@@ -225,6 +247,9 @@ class EvalConfig:
         if sep.reference not in {"auto", "instance_miou", "depth_alignment", "pose", "reference_labels"}:
             raise ValueError(f"Unknown separability reference {sep.reference!r}")
         for name, options in self.dataset_options.items():
+            for value in (options.max_scenes, options.optimization_max_samples):
+                if value is not None and (not isinstance(value, int) or value < 1):
+                    raise ValueError(f"{name} dataset limits must be positive integers")
             if not isinstance(options.n_pairs_per_scene, int) or options.n_pairs_per_scene < 1:
                 raise ValueError(f"{name}.n_pairs_per_scene must be a positive integer")
             if not isinstance(options.n_anchors_per_scene, int) or options.n_anchors_per_scene < 1:

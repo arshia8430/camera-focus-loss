@@ -159,7 +159,8 @@ def plot_optimization_trajectories(
     panels += [(name, f"{name} {'↑' if spec.higher_is_better else '↓'}")
                for name, spec in metric_specs.items() if name in sub and sub[name].notna().any()]
     panels += [(name, title) for name, title in (("depth_alignment", "Depth alignment ↑"),
-                                                   ("surface_overlap", "Shared visible surface ↑"))
+                                                   ("surface_overlap", "Shared visible surface ↑"),
+                                                   ("depth_correspondence_error", "Depth correspondence error ↓"))
                if name in sub and sub[name].notna().any()]
     cols = min(4, len(panels))
     rows = int(np.ceil(len(panels) / cols))
@@ -203,6 +204,31 @@ def plot_optimization_objectives(trace: pd.DataFrame, out_path: Path, dpi: int =
     return _save(fig, out_path, dpi)
 
 
+def plot_recovery_and_thresholds(final, thresholds, out_path, dpi=150):
+    if final.empty or thresholds.empty:
+        return None
+    failures = final[final.initial_pose_success == 0]
+    methods = final.optimizer.unique()
+    fig, axes = plt.subplots(1, 2, figsize=(13, max(5, 0.35 * len(methods))))
+    recovery = failures.groupby(["optimizer", "difficulty"]).newly_recovered.mean().unstack()
+    recovery = recovery.reindex(index=methods, columns=["near", "medium", "far"])
+    rates = thresholds.groupby(["optimizer", "threshold_multiplier"]).pose_success.mean().unstack()
+    rates = rates.reindex(index=methods)
+    for ax, table, title in ((axes[0], recovery, "Recovery from initially failed poses"),
+                             (axes[1], rates, "Pose success at different thresholds")):
+        values = table.to_numpy(dtype=float)
+        image = ax.imshow(values, vmin=0, vmax=1, aspect="auto", cmap="viridis")
+        ax.set_xticks(range(len(table.columns)), labels=[str(value) for value in table.columns])
+        ax.set_yticks(range(len(methods)), labels=methods)
+        ax.set_title(title)
+        for i, j in np.ndindex(values.shape):
+            value = values[i, j]
+            ax.text(j, i, f"{value:.0%}" if np.isfinite(value) else "—", ha="center", va="center",
+                    color="black" if np.isfinite(value) and value > 0.65 else "white", fontsize=8)
+    fig.colorbar(image, ax=axes, fraction=0.035, pad=0.04)
+    return _save(fig, out_path, dpi)
+
+
 def generate_dataset_plots(
     out_dir: Path,
     df_pairs: pd.DataFrame,
@@ -239,6 +265,10 @@ def generate_dataset_plots(
                                          out_dir / "plots" / "optimization_objectives.png", dpi=dpi)
         if p:
             plots["optimization_objectives"] = p
+        p = plot_recovery_and_thresholds(opt_res["final"], opt_res.get("threshold_sensitivity", pd.DataFrame()),
+                                         out_dir / "plots" / "optimization_recovery.png", dpi=dpi)
+        if p:
+            plots["optimization_recovery"] = p
     return plots
 
 

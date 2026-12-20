@@ -1,7 +1,7 @@
 """End-to-end single-execution orchestrator for the camera similarity evaluation framework."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import random
@@ -21,7 +21,9 @@ from eval_framework.evaluation import (
     summarize_sensitivity,
     summarize_separability,
 )
+from eval_framework.evaluation.optimization import paired_optimizer_comparisons
 from eval_framework.metrics import build_selected_metrics
+from eval_framework.metrics.base import MetricSpec
 from eval_framework.optimization import run_optimization_benchmark
 from eval_framework.optimization.tuning import tune_learning_rates
 from eval_framework.registry import DATASET_REGISTRY
@@ -49,6 +51,49 @@ def _seed_everything(seed: int) -> None:
         pass
 
 
+def _metric_coverage(stage, frame, metric_specs):
+    """Record finite score coverage for every requested metric in a stage."""
+    rows = []
+    for name in metric_specs:
+        eligible = frame
+        if stage == "separability" and name == "IoU" and "separability_rule" in frame:
+            eligible = frame[~frame.separability_rule.str.startswith("instance_miou")]
+        if stage == "optimization" and "view_valid" in frame and metric_specs[name].category != "geometric":
+            eligible = frame[frame.view_valid.astype(bool)]
+        total = len(eligible)
+        count = int(np.isfinite(eligible[name]).sum()) if name in eligible else 0
+        status = "ok" if total and count == total else ("partial" if count else "unavailable")
+        if stage == "separability" and name == "IoU" and len(frame) and not total:
+            status = "inapplicable"  # The labeling reference cannot evaluate itself.
+        rows.append({"stage": stage, "metric": name, "expected": total, "finite": count, "status": status})
+    return rows
+
+
+def _coverage_status(rows):
+    applicable = [row for row in rows if row["status"] != "inapplicable"]
+    if not applicable or all(row["status"] == "ok" for row in applicable):
+        return "ok"
+    return "partial" if any(row["finite"] for row in applicable) else "unavailable"
+
+
+def _optimization_summary(frame, metric_specs, group_columns):
+    columns = [c for c in ["pose_success", "initial_pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc",
+                           "learning_rate", "normalized_pose_error", "view_valid"] if c in frame]
+    columns += [name for name, spec in metric_specs.items() if spec.category != "geometric" and name in frame]
+    columns += [name for name in ("depth_alignment", "surface_overlap", "instance_miou", "depth_correspondence_error")
+                if name in frame]
+    grouped = frame.groupby(group_columns, sort=False)
+    summary = grouped[columns].mean()
+    summary["loss_key"] = grouped["loss_key"].first()
+    summary["n_samples"] = grouped.size()
+    summary["n_scenes"] = grouped["scene"].nunique()
+    summary["n_initial_failures"] = grouped["initial_pose_success"].apply(lambda x: int((x == 0).sum()))
+    summary["n_newly_recovered"] = grouped["newly_recovered"].sum()
+    summary["recovery_rate_from_failure"] = summary["n_newly_recovered"] / summary["n_initial_failures"].replace(0, np.nan)
+    summary["n_lost_initial_success"] = grouped["lost_initial_success"].sum()
+    return summary.reset_index()
+
+
 def run_pipeline(
     cfg: EvalConfig,
     dataset_adapters: Optional[Dict[str, Any]] = None,
@@ -67,8 +112,8 @@ def run_pipeline(
     save_config(cfg, out_root / "resolved_config.json")
     cache = CacheManager(cfg.resolved_cache_dir(), enabled=cfg.cache_enabled)
 
-    metrics = build_selected_metrics(cfg)
-    metric_specs = {m.spec.name: m.spec for m in metrics}
+    base_cfg = cfg
+    all_metrics = build_selected_metrics(cfg)
 
     dataset_statuses: List[Dict[str, Any]] = []
     cross_sep_frames: List[pd.DataFrame] = []
@@ -78,7 +123,8 @@ def run_pipeline(
     manifest_datasets: Dict[str, Any] = {}
     seen = set()
 
-    for ds_key in cfg.datasets:
+    for ds_key in base_cfg.datasets:
+        cfg = base_cfg
         if dataset_adapters and ds_key in dataset_adapters:
             adapter = dataset_adapters[ds_key]
             ds_name = adapter.name
@@ -90,6 +136,20 @@ def run_pipeline(
         if ds_name in seen:
             raise ValueError(f"Dataset {ds_name!r} selected more than once through aliases")
         seen.add(ds_name)
+
+        options = cfg.dataset_options[ds_name]
+        opt_overrides = {key: value for key, value in {
+            "metrics": options.optimization_metrics, "enabled": options.optimization_enabled,
+            "max_samples": options.optimization_max_samples,
+            "tune_learning_rates": options.tune_learning_rates,
+        }.items() if value is not None}
+        sensitivity = cfg.evaluation.sensitivity
+        if options.sensitivity_enabled is not None:
+            sensitivity = replace(sensitivity, enabled=options.sensitivity_enabled)
+        cfg = replace(cfg, optimization=replace(cfg.optimization, **opt_overrides),
+                      evaluation=replace(cfg.evaluation, sensitivity=sensitivity))
+        metrics = [metric for metric in all_metrics if metric.spec.name not in options.exclude_metrics]
+        metric_specs = {metric.spec.name: metric.spec for metric in metrics}
 
         avail, reason = adapter.check_available()
         caps = asdict(adapter.capabilities())
@@ -104,10 +164,12 @@ def run_pipeline(
         scene_errors = {}
         tuning_ids = {str(sid) for sid in cfg.dataset_options[ds_name].tuning_scenes}
         evaluation_ids = [sid for sid in adapter.scene_ids() if str(sid) not in tuning_ids]
+        if options.max_scenes is not None:
+            evaluation_ids = evaluation_ids[:options.max_scenes]
         for sid in evaluation_ids:
             try:
                 scene_handles.append(adapter.load_scene(sid))
-            except (ValueError, OSError) as exc:
+            except (ValueError, OSError, RuntimeError) as exc:
                 scene_errors[str(sid)] = str(exc)
         if not scene_handles:
             msg = f"Dataset '{ds_name}' returned 0 scenes"
@@ -116,7 +178,15 @@ def run_pipeline(
             continue
 
         # 1. Paired evaluation across all scenes
-        df_pairs, statuses, scene_bundles = run_paired_protocol(scene_handles, metrics, cfg, ds_name, cache)
+        try:
+            df_pairs, statuses, scene_bundles = run_paired_protocol(scene_handles, metrics, cfg, ds_name, cache)
+        except (RuntimeError, OSError, ValueError) as exc:
+            reason = f"Paired evaluation failed: {type(exc).__name__}: {exc}"
+            for handle in scene_handles:
+                handle.release()
+            dataset_statuses.append({"dataset": ds_name, "status": "unavailable", "reason": reason, **caps})
+            manifest_datasets[ds_name] = {"status": "unavailable", "reason": reason, "capabilities": caps}
+            continue
         scene_errors.update({str(sid): b["error"] for sid, b in scene_bundles.items() if "error" in b})
         scene_bundles = {sid: b for sid, b in scene_bundles.items() if "error" not in b}
         if df_pairs.empty:
@@ -125,6 +195,7 @@ def run_pipeline(
             manifest_datasets[ds_name] = {"status": "unavailable", "reason": msg, "capabilities": caps, "scene_errors": scene_errors}
             continue
         df_pairs.to_csv(ds_dir / "pairs_metrics.csv", index=False)
+        coverage_rows = _metric_coverage("pairs", df_pairs, metric_specs)
         camera_rows = []
         for bundle in scene_bundles.values():
             frame = bundle["df"][["sample_uid", "scene", "anchor"]].copy()
@@ -154,6 +225,12 @@ def run_pipeline(
                                             reference_pose_metric=cfg.evaluation.reference_pose_metric)
             corr_df.to_csv(ds_dir / "correlation_matrix.csv")
             rank_df.to_csv(ds_dir / "ranking_agreement.csv", index=False)
+            for name in metric_specs:
+                comparisons = rank_df[rank_df.metric == name] if not rank_df.empty else pd.DataFrame()
+                finite = int(comparisons.spearman_rho.notna().sum()) if not comparisons.empty else 0
+                coverage_rows.append({"stage": "ranking", "metric": name, "expected": len(comparisons),
+                                      "finite": finite, "status": "ok" if finite and finite == len(comparisons)
+                                      else "partial" if finite else "unavailable"})
             if not rank_df.empty:
                 r_copy = rank_df.copy()
                 r_copy.insert(0, "dataset", ds_name)
@@ -161,23 +238,60 @@ def run_pipeline(
         else:
             corr_df, rank_df = pd.DataFrame(), pd.DataFrame()
 
-        df_sens = run_sensitivity_protocol(
-            [b["handle"] for b in scene_bundles.values()], metrics, cfg, ds_name, cache)
+        stage_errors = {}
+        try:
+            df_sens = run_sensitivity_protocol(
+                [b["handle"] for b in scene_bundles.values()], metrics, cfg, ds_name, cache)
+        except (RuntimeError, OSError, ValueError) as exc:
+            stage_errors["sensitivity"] = f"{type(exc).__name__}: {exc}"
+            df_sens = pd.DataFrame()
         if not df_sens.empty:
             df_sens.to_csv(ds_dir / "sensitivity_raw.csv", index=False)
-            sens_df = summarize_sensitivity(df_sens, metric_specs)
+            sensitivity_specs = dict(metric_specs)
+            for name in ("depth_alignment", "depth_alignment_2pct", "depth_alignment_10pct", "surface_overlap", "depth_correspondence_error"):
+                if name in df_sens:
+                    sensitivity_specs[name] = MetricSpec(name, "reference", name != "depth_correspondence_error", (), False,
+                                                         "Depth-backed view correspondence", "Requires valid depth maps")
+            sens_df = summarize_sensitivity(df_sens, sensitivity_specs)
             sens_df.to_csv(ds_dir / "sensitivity_summary.csv", index=False)
         else:
             sens_df = pd.DataFrame()
+        if cfg.evaluation.sensitivity.enabled:
+            coverage_rows.extend(_metric_coverage("sensitivity", df_sens, metric_specs))
+            settings = cfg.evaluation.sensitivity
+            counts = {("translation", axis): len({0, *settings.trans_steps_m, *(-v for v in settings.trans_steps_m)})
+                      for axis in ("right", "up", "forward")}
+            counts.update({("rotation", axis): len({0, *settings.rot_steps_deg, *(-v for v in settings.rot_steps_deg)})
+                           for axis in ("yaw", "pitch", "roll")})
+            counts[("focal", "focal_ratio")] = len({1.0, *settings.focal_ratios})
+            observed = df_sens.groupby(["scene", "anchor", "factor", "axis"]).size() if not df_sens.empty else {}
+            pd.DataFrame([
+                {"scene": sid, "anchor": anchor, "factor": factor, "axis": axis,
+                 "requested": count, "accepted": int(observed.get((sid, anchor, factor, axis), 0))}
+                for sid, bundle in scene_bundles.items() if bundle["handle"].capabilities.live_render
+                for anchor in range(settings.n_anchors_per_scene) for (factor, axis), count in counts.items()
+            ]).to_csv(ds_dir / "sensitivity_coverage.csv", index=False)
 
         sep_coverage = {}
         if cfg.evaluation.separability.enabled:
-            sep_pairs, sep_coverage = run_separability_protocol(scene_bundles, metrics, cfg, ds_name, cache)
+            try:
+                sep_pairs, sep_coverage = run_separability_protocol(scene_bundles, metrics, cfg, ds_name, cache)
+            except (RuntimeError, OSError, ValueError) as exc:
+                stage_errors["separability"] = f"{type(exc).__name__}: {exc}"
+                sep_pairs = pd.DataFrame()
+            coverage_rows.extend(_metric_coverage("separability", sep_pairs, metric_specs))
             sep_pairs.to_csv(ds_dir / "separability_pairs.csv", index=False)
             pd.DataFrame.from_dict(sep_coverage, orient="index").rename_axis("scene").to_csv(
                 ds_dir / "separability_coverage.csv")
             sep_df, roc_curves = summarize_separability(sep_pairs, metric_specs)
             sep_df.to_csv(ds_dir / "separability_summary.csv", index=False)
+            rules = sep_pairs.separability_rule.unique() if "separability_rule" in sep_pairs else []
+            for name in metric_specs:
+                expected = sum(not (name == "IoU" and rule.startswith("instance_miou")) for rule in rules)
+                finite = int(sep_df.loc[sep_df.metric == name, "roc_auc"].notna().sum()) if not sep_df.empty else 0
+                coverage_rows.append({"stage": "separability_auc", "metric": name, "expected": expected,
+                                      "finite": finite, "status": "inapplicable" if len(rules) and not expected else
+                                      "ok" if finite and finite == expected else "partial" if finite else "unavailable"})
             if not sep_df.empty:
                 s_copy = sep_df.copy()
                 s_copy.insert(0, "dataset", ds_name)
@@ -186,29 +300,44 @@ def run_pipeline(
             sep_df, roc_curves = pd.DataFrame(), {}
 
         # 3. Optimization experiment
-        tuned_lrs, tuning_df, tuning_status, tuning_detail = tune_learning_rates(
-            adapter, cfg, ds_name, evaluation_ids, cache)
+        try:
+            tuned_lrs, tuning_df, tuning_status, tuning_detail = tune_learning_rates(
+                adapter, cfg, ds_name, evaluation_ids, cache)
+        except (RuntimeError, OSError) as exc:
+            stage_errors["tuning"] = f"{type(exc).__name__}: {exc}"
+            tuned_lrs, tuning_df, tuning_status, tuning_detail = {}, pd.DataFrame(), "unavailable", {"reason": str(exc)}
         if cfg.optimization.tune_learning_rates and cfg.optimization.enabled:
             tuning_df.to_csv(ds_dir / "optimization_tuning.csv", index=False)
-        opt_res = run_optimization_benchmark(scene_bundles, metrics, cfg, ds_name, cache, tuned_lrs)
+        try:
+            opt_res = run_optimization_benchmark(scene_bundles, metrics, cfg, ds_name, cache, tuned_lrs,
+                                                 tuning_detail.get("selected_loss_keys"))
+        except (RuntimeError, OSError, ValueError) as exc:
+            stage_errors["optimization"] = f"{type(exc).__name__}: {exc}"
+            opt_res = {"status": "unavailable", "reason": stage_errors["optimization"]}
+        gradient_checks = opt_res.get("gradient_checks", pd.DataFrame())
+        if not gradient_checks.empty:
+            gradient_checks.to_csv(ds_dir / "optimization_gradient_checks.csv", index=False)
         if opt_res.get("status") in {"ok", "partial"} and not opt_res["final"].empty:
             opt_res["trajectory"].to_csv(ds_dir / "optimization_trajectory.csv", index=False)
             opt_res["final"].to_csv(ds_dir / "optimization_final.csv", index=False)
             opt_res["objective_trace"].to_csv(ds_dir / "optimization_objective_trace.csv", index=False)
             fin = opt_res["final"]
-            num_cols = [c for c in ["pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc",
-                                   "learning_rate", "normalized_pose_error"] if c in fin.columns]
-            view_cols = [name for name, spec in metric_specs.items()
-                         if spec.category != "geometric" and name in fin and fin[name].notna().any()]
-            view_cols += [name for name in ("depth_alignment", "surface_overlap", "instance_miou")
-                          if name in fin and fin[name].notna().any()]
-            grouped = fin.groupby("optimizer", sort=False)
-            opt_summary = grouped[num_cols + view_cols].mean()
-            opt_summary["n_samples"] = grouped.size()
-            opt_summary["n_scenes"] = grouped["scene"].nunique()
-            opt_summary = opt_summary.reset_index()
+            opt_summary = _optimization_summary(fin, metric_specs, ["optimizer"])
+            _optimization_summary(fin, metric_specs, ["optimizer", "difficulty"]).to_csv(
+                ds_dir / "optimization_by_difficulty.csv", index=False)
+            opt_summary.to_csv(ds_dir / "optimization_summary.csv", index=False)
+            paired_optimizer_comparisons(fin, metric_specs).to_csv(ds_dir / "optimization_paired_comparisons.csv", index=False)
+            thresholds = opt_res["threshold_sensitivity"]
+            thresholds.to_csv(ds_dir / "optimization_thresholds.csv", index=False)
+            opt_res["summary"] = opt_summary.copy()
             opt_summary.insert(0, "dataset", ds_name)
             cross_opt_frames.append(opt_summary)
+        if cfg.optimization.enabled:
+            coverage_rows.extend(_metric_coverage("optimization", opt_res.get("trajectory", pd.DataFrame()), metric_specs))
+        coverage_df = pd.DataFrame(coverage_rows)
+        coverage_df.to_csv(ds_dir / "metric_stage_coverage.csv", index=False)
+        stage_coverage = {stage: _coverage_status(group.to_dict("records"))
+                          for stage, group in coverage_df.groupby("stage")} if not coverage_df.empty else {}
 
         # 4. Visual results & plots
         visual_cards: List[Dict[str, str]] = []
@@ -286,6 +415,14 @@ def run_pipeline(
             "pair_shortfalls": shortfalls,
             "scene_capabilities": {str(sid): asdict(b["handle"].capabilities) for sid, b in scene_bundles.items()},
             "metric_statuses": statuses,
+            "metric_stage_coverage": stage_coverage,
+            "stage_errors": stage_errors,
+            "excluded_metrics": options.exclude_metrics,
+            "gradient_check_status": ("disabled" if not cfg.optimization.enabled or not cfg.optimization.gradient_checks else
+                                      "inapplicable" if not caps.get("differentiable_rgb") or
+                                      not opt_res.get("gradient_checks_requested", False) else
+                                      "ok" if not gradient_checks.empty and (gradient_checks.status == "ok").all()
+                                      else "partial" if not gradient_checks.empty else "unavailable"),
             "optimization_status": opt_res.get("status"),
             "optimization_reason": opt_res.get("reason"),
             "optimizer_statuses": opt_res.get("optimizer_statuses", []),
@@ -310,6 +447,7 @@ def run_pipeline(
         }
 
     # 6. Cross-dataset comparison report & plots
+    cfg = base_cfg
     cross_sep_df = pd.concat(cross_sep_frames, ignore_index=True) if cross_sep_frames else pd.DataFrame()
     cross_rank_df = pd.concat(cross_rank_frames, ignore_index=True) if cross_rank_frames else pd.DataFrame()
     cross_opt_df = pd.concat(cross_opt_frames, ignore_index=True) if cross_opt_frames else pd.DataFrame()

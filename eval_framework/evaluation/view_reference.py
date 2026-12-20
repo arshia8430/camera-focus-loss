@@ -26,7 +26,7 @@ def depth_view_reference(candidate, target, candidate_depth, target_depth, unit=
     diagonal = np.hypot(width, height)
 
     def direction(src, depths, dst, other):
-        result = np.full((len(depths), 2), np.nan)
+        result = np.full((len(depths), 5), np.nan)
         for i, depth in enumerate(depths):
             valid = np.isfinite(depth) & (depth > 0)
             if not valid.any():
@@ -46,10 +46,16 @@ def depth_view_reference(candidate, target, candidate_depth, target_depth, unit=
             hit_depth = other[i, v, u]
             visible = inside & np.isfinite(hit_depth) & (hit_depth > 0)
             visible &= np.abs(z - hit_depth) <= np.maximum(0.02, 0.03 * hit_depth)
-            aligned = visible & (np.linalg.norm(uv - pixel_xy[valid], axis=1) <= 0.05 * diagonal)
-            result[i] = visible.mean(), aligned.mean()
+            displacement = np.linalg.norm(uv - pixel_xy[valid], axis=1) / diagonal
+            error = np.where(visible, np.minimum(displacement, 1.0), 1.0)
+            result[i] = (visible.mean(), (visible & (displacement <= 0.05)).mean(),
+                         (visible & (displacement <= 0.02)).mean(), (visible & (displacement <= 0.10)).mean(),
+                         error.mean())
         return result
 
-    scores = np.minimum(direction(a, candidate_depth, b, target_depth),
-                        direction(b, target_depth, a, candidate_depth))
-    return {"surface_overlap": scores[:, 0], "depth_alignment": scores[:, 1]}
+    forward = direction(a, candidate_depth, b, target_depth)
+    reverse = direction(b, target_depth, a, candidate_depth)
+    scores = np.minimum(forward, reverse)
+    return {"surface_overlap": scores[:, 0], "depth_alignment": scores[:, 1],
+            "depth_alignment_2pct": scores[:, 2], "depth_alignment_10pct": scores[:, 3],
+            "depth_correspondence_error": np.maximum(forward[:, 4], reverse[:, 4])}

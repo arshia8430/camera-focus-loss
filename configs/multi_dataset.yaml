@@ -26,6 +26,11 @@ dataset_options:
     n_anchors_per_scene: 3
     n_pairs_per_scene: 24
     root: null
+    mode: live
+    max_scenes: 5
+    exclude_metrics: [IoU, Dice, Micro-IoU, Boundary F-score]
+    optimization_metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo]
+    tune_learning_rates: false
 
 metrics:
   geometric: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
@@ -41,7 +46,7 @@ evaluation:
     n_anchors_per_scene: 2
   separability:
     enabled: true
-    reference: auto # Use depth_alignment for a common reference when all datasets provide depth.
+    reference: depth_alignment # Common reference across all live datasets.
     pairs_per_class_per_scene: 6
 
 optimization:

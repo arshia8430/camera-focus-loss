@@ -4,6 +4,7 @@ This repository tests whether the geometry of a camera’s viewing rays improves
 
 - [Focus geometry and loss definitions](documents/METHOD.md) explains the equations, camera conventions, and what the four points capture.
 - [Experiments and evidence](documents/EXPERIMENTS.md) maps the code and data flow, interprets the available results, and documents reproducibility issues.
+- [گزارش وضعیت چارچوب و انتخاب دیتاست‌ها](documents/FRAMEWORK_STATUS_FA.md) summarizes current benchmark results, dataset suitability, and the next research steps in Persian.
 
 ## Running the experiments
 

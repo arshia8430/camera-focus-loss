@@ -24,6 +24,7 @@ Use `--out DIR` or `FOCUS_RESULTS` to choose an output directory. The saved repo
 ```bash
 python run_benchmark.py --config configs/kaggle_quick.yaml --out results/benchmark_smoke
 python run_benchmark.py --config configs/kaggle_all_metrics.yaml --out results/benchmark_all_metrics
+python run_benchmark.py --config configs/kaggle_comprehensive.yaml --out results/benchmark_comprehensive
 python run_benchmark.py --config configs/default.yaml --out results/benchmark_full
 python run_benchmark.py --config configs/multi_dataset.yaml --intergs-root /path/to/InteriorGS --out results/benchmark_multi
 ```
@@ -33,12 +34,13 @@ Select datasets, metric categories, optimizer objectives, and visualizations in 
 | Configuration | Purpose | Evaluation scenes | Pair budget | Optimization |
 | --- | --- | --- | --- | --- |
 | `kaggle_quick.yaml` | Fast GPU smoke test | 2 synthetic | 12 | 5 objectives, 4 starts, 80 steps |
-| `kaggle_all_metrics.yaml` | Check all 24 registered metrics | 2 synthetic | 12 | 14 objectives, 2 starts, 20 steps |
-| `default.yaml` | Full synthetic experiment | 10 synthetic | 480 | 6 objectives, 20 starts, 300 steps |
+| `kaggle_all_metrics.yaml` | Check all 24 registered metrics | 2 synthetic | 24 | 15 objectives, 6 starts, 60 steps |
+| `kaggle_comprehensive.yaml` | Broad GPU evaluation and tuning | 4 synthetic, 3 HSSD, optional native InteriorGS | 96 synthetic, 72 HSSD, up to 24 per InteriorGS scene | 15 objectives on meshes, 12 synthetic and 9 HSSD starts, 160 steps |
+| `default.yaml` | Full synthetic experiment | 10 synthetic | 480 | 7 objectives, 30 starts, 300 steps |
 | `multi_dataset.yaml` | Cross-dataset experiment | 3 synthetic, 3 HSSD, configured InteriorGS scenes | 90 synthetic, 72 HSSD, up to 24 per InteriorGS scene | 6 objectives, up to 9 starts per dataset, 300 steps |
 
-Pair budgets are upper bounds for the primary pair evaluation. Separability, sensitivity and learning-rate tuning sample additional cameras. The full configurations tune on disjoint scenes. For InteriorGS, configure the dataset root and tuning scenes before a live experiment.
+Pair budgets are upper bounds for the primary pair evaluation. Separability, sensitivity and learning-rate tuning sample additional cameras. The full configurations tune on disjoint scenes. For the broad run, set `INTERIORGS_ROOT` in the notebook to include up to three native scenes. Supply disjoint native tuning scenes and enable tuning in the YAML for a tuned comparison. Use `configs/interiorgs_exported.yaml` for static exported RGB/depth/mask pairs. The broad run uses a common depth-alignment reference and includes a multiscale MSE optimizer, gradient diagnostics, paired comparisons, and recovery by initial difficulty.
 
-[Run on Kaggle from VS Code](run_kaggle.ipynb) by connecting the notebook to Kaggle's Jupyter server. The notebook fetches a Git branch or commit and displays output from `run_benchmark.py`. After editing the source locally, publish the desired Git ref or sync the edited files into the remote checkout. See the [benchmark protocol and dataset formats](documents/EXPERIMENTS.md#configurable-benchmark) for setup and interpretation.
+[Run on Kaggle from VS Code](run_kaggle.ipynb) by connecting the notebook to Kaggle's Jupyter server. The notebook defaults to the broad configuration, fetches a Git branch or commit and displays output from `run_benchmark.py`. Attach an `HF_TOKEN` Kaggle secret with access to DINOv3 if needed. After editing the source locally, publish the desired Git ref or sync the edited files into the remote checkout. See the [benchmark protocol and dataset formats](documents/EXPERIMENTS.md#configurable-benchmark) for setup and interpretation.
 
 The final Kaggle cell creates a downloadable ZIP and embeds numerical outputs in the saved notebook. After saving the notebook in VS Code, extract the numerical results with `python scripts/extract_kaggle_results.py run_kaggle.ipynb results/kaggle_run`.

@@ -58,12 +58,12 @@ def load_split(scenes):
 # ======================================================================================
 def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None,
              translation_scale=T_SCALE, objective_trace=None, acceptance_fn=None,
-             acceptance_trace=None, backtracks=3, acceptance_subset_fn=None):
+             acceptance_trace=None, backtracks=3, acceptance_subset_fn=None, camera_trace=None):
     """Optimise every camera of D independently (Adam + cosine LR) to match its GT camera under loss `fn`.
 
     Parameters per camera: translation offset dt (scaled by T_SCALE), rotation increment w (axis-angle) and log-focal lf.
     Returns the record of the three normalised error components, shape (steps+1, 3, B); a camera has converged
-    when all components are < 1. If `snaps` is a list, the camera batch is appended to it every `snap_every` steps.
+    when all components are < 1. `snaps` captures selected steps; `camera_trace`, when supplied, captures every camera batch.
     """
     cam0, gt = D["cams"], D["gt"]
     if steps < 1:
@@ -85,8 +85,13 @@ def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=Non
     accepted_value = None
     for it in range(steps + 1):
         c = camera()
-        if snaps is not None and (it in snap_steps if snap_steps is not None else it % snap_every == 0):
-            snaps.append({k: v.detach().clone() for k, v in c.items()})
+        capture_snapshot = snaps is not None and (it in snap_steps if snap_steps is not None else it % snap_every == 0)
+        if capture_snapshot or camera_trace is not None:
+            captured = {k: v.detach().clone() for k, v in c.items()}
+            if capture_snapshot:
+                snaps.append(captured)
+            if camera_trace is not None:
+                camera_trace.append(captured)
         with torch.no_grad():
             e = pose_errors(c, gt)
             comp = torch.stack([e["rot_deg"] / ROT_T, e["trans"] / D["thr_t"], e["logf"] / LOGF_T])

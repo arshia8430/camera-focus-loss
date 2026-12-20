@@ -22,7 +22,7 @@ from eval_framework.evaluation import (
     summarize_sensitivity,
     summarize_separability,
 )
-from eval_framework.evaluation.optimization import paired_optimizer_comparisons
+from eval_framework.evaluation.optimization import paired_optimizer_comparisons, summarize_checkpoints
 from eval_framework.metrics import build_selected_metrics
 from eval_framework.metrics.base import MetricSpec
 from eval_framework.optimization import run_optimization_benchmark
@@ -36,7 +36,7 @@ from eval_framework.visualization import (
     render_pair_cards,
 )
 from experiments.protocols import run_paired_protocol, run_sensitivity_protocol, run_separability_protocol
-from experiments.perturbations import cam_to_numpy
+from eval_framework.view_archive import add_camera_columns
 
 
 def _seed_everything(seed: int) -> None:
@@ -209,12 +209,8 @@ def run_pipeline(
         camera_rows = []
         for bundle in scene_bundles.values():
             frame = bundle["df"][["sample_uid", "scene", "anchor"]].copy()
-            frame["scene_units_per_metre"] = bundle["handle"].unit
-            for role in ("target", "candidate"):
-                cam = cam_to_numpy(bundle["suite"][f"{role}_cam"])
-                for key, array in cam.items():
-                    for j, column in enumerate(array.reshape(len(frame), -1).T):
-                        frame[f"{role}_{key}_{j}"] = column
+            add_camera_columns(frame, bundle["suite"]["target_cam"], bundle["suite"]["candidate_cam"],
+                               bundle["handle"].unit)
             camera_rows.append(frame)
         pd.concat(camera_rows, ignore_index=True).to_csv(ds_dir / "paired_cameras.csv", index=False)
 
@@ -346,6 +342,8 @@ def run_pipeline(
             gradient_checks.to_csv(ds_dir / "optimization_gradient_checks.csv", index=False)
         if opt_res.get("status") in {"ok", "partial"} and not opt_res["final"].empty:
             opt_res["trajectory"].to_csv(ds_dir / "optimization_trajectory.csv", index=False)
+            summarize_checkpoints(opt_res["trajectory"], metric_specs).to_csv(
+                ds_dir / "optimization_checkpoint_summary.csv", index=False)
             opt_res["final"].to_csv(ds_dir / "optimization_final.csv", index=False)
             opt_res["objective_trace"].to_csv(ds_dir / "optimization_objective_trace.csv", index=False)
             fin = opt_res["final"]
@@ -458,6 +456,8 @@ def run_pipeline(
                                       "ok" if not gradient_checks.empty and (gradient_checks.status == "ok").all()
                                       else "partial" if not gradient_checks.empty else "unavailable"),
             "optimization_status": opt_res.get("status"),
+            "optimization_snapshot_steps": cfg.optimization.snapshot_steps() if cfg.optimization.enabled else [],
+            "archived_scored_views": cfg.evaluation.archive_scored_views,
             "optimization_reason": opt_res.get("reason"),
             "optimizer_statuses": opt_res.get("optimizer_statuses", []),
             "tuning_status": tuning_status,

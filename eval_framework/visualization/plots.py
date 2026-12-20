@@ -204,6 +204,33 @@ def plot_optimization_objectives(trace: pd.DataFrame, out_path: Path, dpi: int =
     return _save(fig, out_path, dpi)
 
 
+def plot_pose_convergence(trace: pd.DataFrame, out_path: Path, dpi: int = 150) -> str | None:
+    """Use every optimizer step for pose curves and recovery from initially failed starts."""
+    if trace.empty or "pose_success" not in trace:
+        return None
+    panels = [("rot_deg", "Rotation error (deg)"), ("trans_m", "Translation error (m)"),
+              ("logf", "Absolute log-focal error"), ("normalized_pose_error", "Normalized pose error"),
+              ("pose_success", "Pose success"), ("recovery", "Recovery of initially failed poses")]
+    fig, axes = plt.subplots(2, 3, figsize=(14, 8), squeeze=False)
+    for ax, (column, title) in zip(axes.flat, panels):
+        for optimizer, group in trace.groupby("optimizer", sort=False):
+            if column == "recovery":
+                group = group[group.initial_pose_success == 0]
+                values = group.groupby("step").pose_success.mean()
+            else:
+                values = group.groupby("step")[column].mean()
+            ax.plot(values.index, values, label=optimizer)
+        ax.set_title(title)
+        ax.set_xlabel("Step")
+        ax.grid(alpha=0.25)
+        if column in {"pose_success", "recovery"}:
+            ax.set_ylim(-0.02, 1.02)
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    fig.legend(handles, labels, fontsize=8, loc="lower center", ncols=min(5, len(labels)))
+    fig.tight_layout(rect=(0, 0.06, 1, 1))
+    return _save(fig, out_path, dpi)
+
+
 def plot_recovery_and_thresholds(final, thresholds, out_path, dpi=150):
     if final.empty or thresholds.empty:
         return None
@@ -265,6 +292,10 @@ def generate_dataset_plots(
                                          out_dir / "plots" / "optimization_objectives.png", dpi=dpi)
         if p:
             plots["optimization_objectives"] = p
+        p = plot_pose_convergence(opt_res.get("objective_trace", pd.DataFrame()),
+                                  out_dir / "plots" / "optimization_pose_convergence.png", dpi=dpi)
+        if p:
+            plots["optimization_pose_convergence"] = p
         p = plot_recovery_and_thresholds(opt_res["final"], opt_res.get("threshold_sensitivity", pd.DataFrame()),
                                          out_dir / "plots" / "optimization_recovery.png", dpi=dpi)
         if p:

@@ -1,6 +1,7 @@
 """Runs camera optimization under selected losses and scores initial/trajectory/final views."""
 from __future__ import annotations
 
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -14,6 +15,7 @@ from eval_framework.metrics.geometric import resolve_loss_key, camera_loss_in_me
 from eval_framework.metrics.image import mse_pyramid_objective
 from eval_framework.metrics.perceptual import LPIPSMetric
 from eval_framework.registry import METRIC_REGISTRY
+from eval_framework.view_archive import archive_scored_views, score_archived_rgb
 from experiments.perturbations import cam_to_numpy
 from experiments.protocols import _render_and_cache_views, _view_references, evaluate_metric_suite
 
@@ -186,9 +188,14 @@ def run_optimization_benchmark(
     gradient_rows = []
     threshold_rows = []
     visual_records: Dict[str, Dict[str, Any]] = {}
-    need_rgb = cfg.visualization.enabled or any("rgb" in metric.spec.required_inputs for metric in eval_metrics)
-    need_masks = cfg.visualization.enabled or any("masks" in metric.spec.required_inputs for metric in eval_metrics)
-    snap_steps = sorted({*range(0, opt_cfg.steps + 1, opt_cfg.snap_every), opt_cfg.steps})
+    need_rgb = cfg.visualization.enabled or cfg.evaluation.archive_scored_views or any("rgb" in metric.spec.required_inputs for metric in eval_metrics)
+    need_masks = cfg.visualization.enabled or cfg.evaluation.archive_scored_views or any("masks" in metric.spec.required_inputs for metric in eval_metrics)
+    snap_steps = opt_cfg.snapshot_steps()
+    # Score expensive frozen encoders after releasing scene meshes. The archive
+    # preserves the exact checkpoint inputs, allowing one encoder at a time.
+    deferred_metrics = [m for m in eval_metrics if cfg.evaluation.archive_scored_views and
+                        m.spec.category == "perceptual" and m.spec.required_inputs == ("rgb",)]
+    inline_metrics = [m for m in eval_metrics if m not in deferred_metrics]
 
     # Group samples by scene so scene meshes/points are reused cleanly.
     by_scene: Dict[Any, List[Dict[str, Any]]] = {}
@@ -256,7 +263,7 @@ def run_optimization_benchmark(
             views = _render_and_cache_views(
                 sc, renderer_camera(t_cam), renderer_camera(safe_cam), cache, cfg.image_size,
                 need_rgb=need_rgb, need_masks=need_masks,
-                need_depth=bool(eval_metrics) and sc.capabilities.depth,
+                need_depth=(bool(eval_metrics) or cfg.evaluation.archive_scored_views) and sc.capabilities.depth,
             )
             err = pose_errors(cam_batch, t_cam)
             pose_err = {"rot_deg": err["rot_deg"].detach().cpu().numpy(),
@@ -276,9 +283,9 @@ def run_optimization_benchmark(
                 tag=f"opt_{opt_label}_step{step}",
                 extra={"unit": sc.unit},
             )
-            m_vals, _ = evaluate_metric_suite(eval_metrics, ctx)
+            m_vals, _ = evaluate_metric_suite(inline_metrics, ctx)
             # Invalidate image/region metrics on out-of-bounds/invalid camera views rather than reporting target fallback.
-            for m_obj in eval_metrics:
+            for m_obj in inline_metrics:
                 if m_obj.spec.category in {"image", "perceptual", "region"}:
                     arr = m_vals[m_obj.spec.name]
                     arr[~valid_mask] = np.nan
@@ -322,6 +329,7 @@ def run_optimization_benchmark(
             for key, array in cam_to_numpy(cam_batch).items():
                 for j, component in enumerate(array.reshape(n_b, -1).T):
                     df_step[f"camera_{key}_{j}"] = component
+            archive_scored_views(cfg, dataset_name, df_step, views, candidate_valid=valid_mask)
             return df_step, views
 
         # Score initial views once and attach to visual records.
@@ -410,6 +418,7 @@ def run_optimization_benchmark(
 
             snaps: List[Dict[str, torch.Tensor]] = []
             objective_trace, acceptance_trace = [], []
+            camera_trace = [] if cfg.evaluation.archive_scored_views else None
             lr = (learning_rates or {}).get(opt_label, opt_cfg.image_lr if rgb_loss else opt_cfg.lr)
             if dev.type == "cuda":
                 torch.cuda.synchronize()
@@ -418,7 +427,7 @@ def run_optimization_benchmark(
                 rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
                                translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
                                acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks,
-                               acceptance_subset_fn=guard)
+                               acceptance_subset_fn=guard, camera_trace=camera_trace)
             except (RuntimeError, ValueError) as exc:
                 skipped[opt_label].add(f"Scene {scene_id}: {type(exc).__name__}: {exc}")
                 continue
@@ -435,7 +444,7 @@ def run_optimization_benchmark(
                 completed_scenes[opt_label].add(scene_id)
             else:
                 skipped[opt_label].add(f"Scene {scene_id}: nonfinite objective or acceptance scores")
-            objective_rows.append(pd.DataFrame({
+            trace_frame = pd.DataFrame({
                 "dataset": dataset_name, "scene": scene_id, "optimizer": opt_label,
                 "loss_key": loss_key,
                 "sample_uid": np.tile([s["sample_uid"] for s in sc_samples], opt_cfg.steps + 1),
@@ -445,7 +454,20 @@ def run_optimization_benchmark(
                 "rot_deg": (rec[:, 0] * ROT_T).cpu().numpy().ravel(),
                 "trans_m": (rec[:, 1] * thr_t[None] / sc.unit).cpu().numpy().ravel(),
                 "logf": (rec[:, 2] * LOGF_T).cpu().numpy().ravel(),
-            }))
+                "normalized_pose_error": rec.max(dim=1).values.cpu().numpy().ravel(),
+                "pose_success": (rec.max(dim=1).values < 1).cpu().numpy().ravel(),
+                "rotation_threshold_deg": ROT_T,
+                "translation_threshold_m": np.tile(thr_t.cpu().numpy() / sc.unit, opt_cfg.steps + 1),
+                "log_focal_threshold": LOGF_T,
+                "difficulty": np.tile([s["difficulty"] for s in sc_samples], opt_cfg.steps + 1),
+                "initial_pose_success": np.tile(df_init["pose_success"].to_numpy(), opt_cfg.steps + 1),
+            })
+            if camera_trace is not None:
+                for key in ("K", "R", "t"):
+                    values = torch.stack([camera[key] for camera in camera_trace]).cpu().numpy()
+                    for component, column in enumerate(values.reshape(len(trace_frame), -1).T):
+                        trace_frame[f"camera_{key}_{component}"] = column
+            objective_rows.append(trace_frame)
             for multiplier in opt_cfg.pose_threshold_multipliers:
                 scaled = metrics_from_record(rec / multiplier)
                 threshold_rows.append(pd.DataFrame({
@@ -465,6 +487,8 @@ def run_optimization_benchmark(
                 else:
                     valid_mask = view_valid(snap_cam)
                     df_step, views = score_camera_batch(snap_cam, opt_label, step_idx, valid_mask)
+                df_step["initial_pose_success"] = df_init["pose_success"].to_numpy()
+                df_step["valid_pose_success"] = (df_step["pose_success"] == 1) & df_step["view_valid"]
                 df_step["objective_loss"] = objectives[step_idx]
                 df_step["acceptance_loss"] = acceptance[step_idx]
                 df_step["learning_rate"] = lr
@@ -520,6 +544,22 @@ def run_optimization_benchmark(
 
     df_traj = pd.concat(traj_rows, ignore_index=True) if traj_rows else pd.DataFrame()
     df_final = pd.concat(final_rows, ignore_index=True) if final_rows else pd.DataFrame()
+    if deferred_metrics and not df_traj.empty:
+        print(f"[{dataset_name}] batched perceptual checkpoint evaluation", flush=True)
+        df_traj, _ = score_archived_rgb(df_traj, Path(cfg.output_dir) / dataset_name,
+                                        dataset_name, deferred_metrics, cache)
+        names = [metric.spec.name for metric in deferred_metrics]
+        keys = ["scene", "sample_uid", "optimizer", "step"]
+        if not df_final.empty:
+            df_final = df_final.merge(df_traj[keys + names], on=keys, how="left", validate="one_to_one")
+        scores = df_traj.set_index(["sample_uid", "optimizer", "step"])[names]
+        for uid, record in visual_records.items():
+            record["initial_row"].update(scores.loc[(uid, "initial", 0)].to_dict())
+            for method, view in record["optimized"].items():
+                view["row"].update(scores.loc[(uid, method, view["row"]["step"])].to_dict())
+            for method, snapshots in record["snapshots_rgb"].items():
+                for step, _, _, row in snapshots:
+                    row.update(scores.loc[(uid, method, step)].to_dict())
     for label, loss_key, _, _ in active_losses:
         status = "ok" if completed[label] == len(work_batches) else ("partial" if completed[label] else "unavailable")
         opt_statuses.append({"optimizer": label, "loss_key": loss_key, "status": status,

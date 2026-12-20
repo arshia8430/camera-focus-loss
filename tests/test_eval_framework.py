@@ -397,6 +397,7 @@ def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
     cfg.metrics.image = ["MSE", "PSNR", "SSIM", "MS-SSIM"]
     cfg.metrics.perceptual = ["Perception Encoder"]  # Will gracefully report unavailable if perception_models missing
     cfg.metrics.region = ["IoU", "Dice", "Boundary F-score"]
+    cfg.evaluation.archive_scored_views = True
     cfg.evaluation.sensitivity.n_anchors_per_scene = 1
     cfg.evaluation.sensitivity.trans_steps_m = [0.1, 0.5]
     cfg.evaluation.sensitivity.rot_steps_deg = [5.0, 25.0]
@@ -417,6 +418,12 @@ def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
     assert (ds_dir / "correlation_matrix.csv").is_file()
     assert (ds_dir / "sensitivity_summary.csv").is_file()
     assert (ds_dir / "separability_summary.csv").is_file()
+    for filename in ("pairs_metrics.csv", "sensitivity_raw.csv", "separability_pairs.csv"):
+        scored = pd.read_csv(ds_dir / filename)
+        assert scored.target_view_file.notna().all()
+        assert scored.candidate_view_file.map(lambda p: (ds_dir / p).is_file()).all()
+        if filename != "pairs_metrics.csv":
+            assert {"target_K_0", "candidate_R_0", "scene_units_per_metre"} <= set(scored)
     assert (ds_dir / "report.md").is_file()
     assert (ds_dir / "report.html").is_file()
     assert list((ds_dir / "visual_cards").glob("pair_*.png"))
@@ -503,6 +510,8 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     cfg.optimization.gradient_checks = True
     cfg.optimization.steps = 49
     cfg.optimization.snap_every = 20
+    cfg.optimization.extra_snapshot_steps = [1, 5, 10, 100]
+    cfg.evaluation.archive_scored_views = True
     cfg.visualization.num_samples = 1
     manifest = run_pipeline(cfg, dataset_adapters={"mock_synth": LiveAdapter(options, image_size=32)})
     dataset = manifest["datasets"]["mock_synth"]
@@ -516,7 +525,16 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     assert pairs.groupby("scene").size().tolist() == [6, 6]
     trace = pd.read_csv(root / "optimization_trajectory.csv")
     final = pd.read_csv(root / "optimization_final.csv")
-    assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 20, 40, 49]
+    assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 1, 5, 10, 20, 40, 49]
+    assert dataset["optimization_snapshot_steps"] == [0, 1, 5, 10, 20, 40, 49]
+    assert (root / "optimization_checkpoint_summary.csv").is_file()
+    archived_path = root / trace["target_view_file"].iloc[0]
+    with np.load(archived_path, allow_pickle=False) as archived:
+        assert archived["rgb"].shape == (32, 32, 3)
+        assert archived["masks"].shape == (32, 32)
+    assert trace[trace.view_valid].candidate_view_file.map(lambda p: (root / p).is_file()).all()
+    np.testing.assert_allclose(trace.LPIPS, 4 * trace.MSE, equal_nan=True, atol=1e-6)
+    assert final.LPIPS.notna().all()
     assert final.groupby("optimizer")["sample_uid"].apply(frozenset).nunique() == 1
     assert np.isfinite(final.objective_loss).all()
     assert final.batch_size.max() <= 2
@@ -526,12 +544,19 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
         end = final[final.optimizer == label].objective_loss.mean()
         assert np.isfinite(end) and end < start
     objectives = pd.read_csv(root / "optimization_objective_trace.csv")
+    assert objectives.groupby(["optimizer", "sample_uid"]).size().eq(50).all()
+    camera_columns = [c for c in trace if c.startswith("camera_")]
+    keys = ["scene", "sample_uid", "optimizer", "step"]
+    matched = trace[trace.optimizer != "initial"].merge(objectives[keys + camera_columns], on=keys, suffixes=("_checkpoint", "_step"))
+    for column in camera_columns:
+        np.testing.assert_allclose(matched[f"{column}_checkpoint"], matched[f"{column}_step"], atol=1e-7)
     for _, sample in objectives[objectives.optimizer == "MSE"].groupby("sample_uid"):
         assert (sample.acceptance_loss.diff().dropna() <= 1e-8).all()
     assert list((root / "visual_cards").glob("opt_*.png"))
     assert list((root / "visual_cards").glob("opt_*.gif"))
     assert (root / "plots" / "optimization_curves.png").is_file()
     assert (root / "plots" / "optimization_objectives.png").is_file()
+    assert (root / "plots" / "optimization_pose_convergence.png").is_file()
     assert (tmp_path / "cross_dataset_optimization.csv").is_file()
     assert set(final.difficulty) == {"near", "medium", "far"}
     assert final.groupby("optimizer").size().eq(6).all()
@@ -543,6 +568,12 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     assert (root / "optimization_by_difficulty.csv").is_file()
     assert (root / "optimization_paired_comparisons.csv").is_file()
     assert (root / "metric_stage_coverage.csv").is_file()
+    from scripts.replay_rgb_metrics import replay_run
+    destination = tmp_path / "replay"
+    assert replay_run(tmp_path, destination, ["MSE"])
+    replayed = pd.read_csv(destination / "mock_synth" / "optimization_trajectory.csv")
+    np.testing.assert_allclose(replayed.MSE, trace.MSE, equal_nan=True, atol=1e-8)
+    assert (destination / "mock_synth" / "optimization_checkpoint_summary.csv").is_file()
 
 
 def test_differentiable_structural_scores_match_eval_metrics():

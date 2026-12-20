@@ -1,4 +1,4 @@
-# Rerun HSSD after the renderer corrections, with a shorter all-objective T4 budget.
+# Follow-up with full checkpoint evidence and a shorter all-objective T4 budget.
 seed: 0
 image_size: 224
 output_dir: results/eval_kaggle_hssd_followup
@@ -25,6 +25,7 @@ dataset_options:
     mode: live
     scenes: []
     max_scenes: 3
+    tuning_scenes: ["0004_840011", "0005_840050"]
     n_anchors_per_scene: 2
     n_pairs_per_scene: 24
     perturbation_scales: [0.02, 0.06, 0.15, 0.30, 0.60, 1.0]
@@ -33,12 +34,13 @@ dataset_options:
     exclude_metrics: [IoU, Dice, Micro-IoU, Boundary F-score]
     optimization_metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
     optimization_max_samples: 9
-    tune_learning_rates: false # Enable with disjoint native tuning scenes.
+    tune_learning_rates: true # Disjoint official scenes for geometric objectives.
 
 # Omitted metrics selection uses all 24 registered evaluators.
 evaluation:
   max_samples: null
   correlations: true
+  archive_scored_views: true
   top_k: 5
   sensitivity:
     n_anchors_per_scene: 1
@@ -66,6 +68,7 @@ optimization:
   guard_image_objective: true
   gradient_checks: true
   snap_every: 25
+  extra_snapshot_steps: [1, 5, 10]
   tune_learning_rates: true
   tuning_steps: 40
   tuning_max_samples: 4

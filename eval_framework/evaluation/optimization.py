@@ -37,3 +37,25 @@ def paired_optimizer_comparisons(final, metric_specs, baselines=("Hard", "P-MSE"
                              "bootstrap_lo": low, "bootstrap_hi": high,
                              "n_samples": len(delta), "n_scenes": len(scene_delta)})
     return pd.DataFrame(rows)
+
+
+def summarize_checkpoints(trajectory, metric_specs):
+    """One row per optimizer, checkpoint and evaluator, with explicit finite coverage."""
+    directions = {"pose_success": True, "rot_deg": False, "trans_m": False, "logf": False,
+                  "view_valid": True, "depth_alignment": True, "surface_overlap": True,
+                  "depth_correspondence_error": False, "instance_miou": True}
+    directions.update({name: spec.higher_is_better for name, spec in metric_specs.items()})
+    rows = []
+    for (optimizer, step), group in trajectory[trajectory.optimizer != "initial"].groupby(["optimizer", "step"]):
+        for name, higher in directions.items():
+            if name not in group:
+                continue
+            values = pd.to_numeric(group[name], errors="coerce")
+            valid = np.isfinite(values)
+            scene_means = group.loc[valid].assign(score=values[valid]).groupby("scene").score.mean()
+            rows.append({"optimizer": optimizer, "step": step, "metric": name, "higher_is_better": higher,
+                         "n_samples": len(group), "n_valid_views": int(group.view_valid.sum()),
+                         "n_finite": int(valid.sum()), "n_scenes": len(scene_means),
+                         "mean": values[valid].mean(), "median": values[valid].median(),
+                         "std": values[valid].std(), "scene_mean": scene_means.mean()})
+    return pd.DataFrame(rows)

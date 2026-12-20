@@ -39,6 +39,7 @@ dataset_options:
 evaluation:
   max_samples: null
   correlations: true
+  archive_scored_views: true
   top_k: 5
   sensitivity:
     n_anchors_per_scene: 1
@@ -66,6 +67,7 @@ optimization:
   guard_image_objective: true
   gradient_checks: true
   snap_every: 40
+  extra_snapshot_steps: [1, 5, 10, 25, 50, 100]
   tune_learning_rates: true
   tuning_steps: 65
   tuning_max_samples: 6

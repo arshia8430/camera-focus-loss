@@ -58,9 +58,10 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
         for variant in settings.tuning_loss_variants.get(name, [name]):
             tune_cfg = replace(cfg, optimization=replace(
                 settings, metrics=[variant], max_samples=settings.tuning_max_samples,
-                steps=settings.tuning_steps, snap_every=settings.tuning_steps,
+                steps=settings.tuning_steps, snap_every=settings.tuning_steps, extra_snapshot_steps=[],
                 tune_learning_rates=False, gradient_checks=False,
-            ), visualization=replace(cfg.visualization, enabled=False))
+            ), visualization=replace(cfg.visualization, enabled=False),
+                evaluation=replace(cfg.evaluation, archive_scored_views=False))
             for lr in sorted(set(grid)):
                 print(f"[{dataset_name}] tuning {variant} lr={lr}", flush=True)
                 started = perf_counter()

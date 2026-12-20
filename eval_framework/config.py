@@ -114,6 +114,7 @@ class EvaluationConfig:
 
     max_samples: Optional[int] = None
     correlations: bool = True
+    archive_scored_views: bool = False  # Include exact RGB, mask and depth inputs in the result archive.
     sensitivity: SensitivityConfig = field(default_factory=SensitivityConfig)
     separability: SeparabilityConfig = field(default_factory=SeparabilityConfig)
     top_k: int = 10
@@ -133,6 +134,7 @@ class OptimizationConfig:
     steps: int = 300
     lr: float = 0.05
     snap_every: int = 50
+    extra_snapshot_steps: List[int] = field(default_factory=list)
     allow_differentiable_image: bool = False
     image_lr: float = 0.005
     guard_image_objective: bool = True
@@ -146,6 +148,10 @@ class OptimizationConfig:
     tuning_max_samples: int = 6
     tuning_steps: int = 100
     tuning_loss_variants: Dict[str, List[str]] = field(default_factory=dict)
+
+    def snapshot_steps(self) -> List[int]:
+        return sorted({0, self.steps, *range(0, self.steps + 1, self.snap_every),
+                       *(step for step in self.extra_snapshot_steps if step <= self.steps)})
 
 
 @dataclass
@@ -216,6 +222,8 @@ class EvalConfig:
                 continue
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{field_name} must be a positive integer")
+        if any(not isinstance(step, int) or isinstance(step, bool) or step < 0 for step in opt.extra_snapshot_steps):
+            raise ValueError("extra_snapshot_steps must contain nonnegative integers")
         if not math.isfinite(opt.lr) or opt.lr <= 0:
             raise ValueError("optimization.lr must be finite and positive")
         if not math.isfinite(opt.gradient_check_eps) or opt.gradient_check_eps <= 0:

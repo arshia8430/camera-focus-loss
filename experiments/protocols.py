@@ -13,6 +13,7 @@ from eval_framework.datasets.base import SceneHandle
 from eval_framework.metrics.base import MetricContext, MetricResult
 from eval_framework.evaluation.view_reference import depth_view_reference
 from instance_metrics import instance_overlap
+from eval_framework.view_archive import archive_scored_views, add_camera_columns
 from experiments.perturbations import (
     build_pair_suite,
     build_sensitivity_suite,
@@ -140,8 +141,8 @@ def run_paired_protocol(
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, str]], Dict[Any, Dict[str, Any]]]:
     """Evaluate all metrics across sampled pairs for all scenes of one dataset."""
     ds_opts = cfg.dataset_options.get(dataset_name, DatasetOptions())
-    need_rgb = cfg.visualization.enabled or any("rgb" in metric.spec.required_inputs for metric in metrics)
-    need_masks = (cfg.visualization.enabled or cfg.evaluation.separability.enabled
+    need_rgb = cfg.visualization.enabled or cfg.evaluation.archive_scored_views or any("rgb" in metric.spec.required_inputs for metric in metrics)
+    need_masks = (cfg.visualization.enabled or cfg.evaluation.archive_scored_views or cfg.evaluation.separability.enabled
                   or any("masks" in metric.spec.required_inputs for metric in metrics))
     rows = []
     scene_bundles: Dict[Any, Dict[str, Any]] = {}
@@ -171,7 +172,8 @@ def run_paired_protocol(
                 views = _render_and_cache_views(
                     sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
                     need_rgb=need_rgb, need_masks=need_masks,
-                    need_depth=sc.capabilities.depth and (cfg.evaluation.correlations or cfg.evaluation.separability.enabled),
+                    need_depth=sc.capabilities.depth and (cfg.evaluation.correlations or cfg.evaluation.separability.enabled
+                                                         or cfg.evaluation.archive_scored_views),
                 )
 
             pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
@@ -216,6 +218,7 @@ def run_paired_protocol(
                 df_scene[name] = vals
             for name, status in statuses.items():
                 scene_statuses.setdefault(name, []).append(status)
+            archive_scored_views(cfg, dataset_name, df_scene, views)
             rows.append(df_scene)
             scene_bundles[sc.scene_id] = {
                 "handle": sc,
@@ -311,14 +314,20 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                                     **{key: suite[key][selected] if suite.get(key) is not None else None
                                        for key in ("target_rgb", "candidate_rgb", "target_masks", "candidate_masks")})
                 values, _ = evaluate_metric_suite(metrics, ctx)
-                rows.append(pd.DataFrame({
+                frame = pd.DataFrame({
                     "dataset": dataset_name, "scene": sid,
                     "sample_uid": [f"{dataset_name}_s{sid}_sep_{i:03d}" for i in np.flatnonzero(selected)],
                     "perturbation_scale": suite["scales"][selected],
                     "separability_label": labels[selected], "separability_rule": rules[selected],
                     "reference_margin": margin[selected],
                     **{key: value[selected] for key, value in {**pose, **references}.items()}, **values,
-                }))
+                })
+                add_camera_columns(frame, ctx.target_cam, ctx.candidate_cam, sc.unit)
+                selected_views = {key: suite[key][selected] if suite.get(key) is not None else None
+                                  for key in ("target_rgb", "candidate_rgb", "target_masks", "candidate_masks",
+                                              "target_depth", "candidate_depth")}
+                archive_scored_views(cfg, dataset_name, frame, selected_views)
+                rows.append(frame)
             sc.release()
             continue
         scene_sep = sep
@@ -421,7 +430,7 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
             t = _index_cam(_concat_cams([a["target_cam"] for a in accepted]), chosen)
             c = _index_cam(_concat_cams([a["candidate_cam"] for a in accepted]), chosen)
             views = _render_and_cache_views(sc, t, c, cache, cfg.image_size,
-                                            need_rgb=any("rgb" in m.spec.required_inputs for m in metrics),
+                                            need_rgb=cfg.evaluation.archive_scored_views or any("rgb" in m.spec.required_inputs for m in metrics),
                                             need_masks=sc.capabilities.instance_masks, need_depth=sc.capabilities.depth)
             ctx = MetricContext(dataset_name, sid, target_cam=t, candidate_cam=c,
                                 target_rgb=views["target_rgb"], candidate_rgb=views["candidate_rgb"],
@@ -440,6 +449,8 @@ def run_separability_protocol(scene_bundles, metrics, cfg, dataset_name, cache):
                 "proposal_anchor": np.concatenate([a["anchor"] for a in accepted])[chosen],
                 **pose, **values, **references,
             })
+            add_camera_columns(frame, t, c, sc.unit)
+            archive_scored_views(cfg, dataset_name, frame, views)
             rows.append(frame)
         sc.release()
     return (pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()), coverage
@@ -457,7 +468,7 @@ def run_sensitivity_protocol(
         return pd.DataFrame()
 
     rows = []
-    need_rgb = any("rgb" in metric.spec.required_inputs for metric in metrics)
+    need_rgb = cfg.evaluation.archive_scored_views or any("rgb" in metric.spec.required_inputs for metric in metrics)
     need_masks = any("masks" in metric.spec.required_inputs for metric in metrics)
     skipped = {}
     for sc in scene_handles:
@@ -507,6 +518,9 @@ def run_sensitivity_protocol(
             df_s[m_name] = vals
         for name, vals in _view_references(sc, suite, views).items():
             df_s[name] = vals
+        df_s["sample_uid"] = [f"{dataset_name}_s{sc.scene_id}_sens_{i:03d}" for i in range(len(df_s))]
+        add_camera_columns(df_s, suite["target_cam"], suite["candidate_cam"], sc.unit)
+        archive_scored_views(cfg, dataset_name, df_s, views)
         rows.append(df_s)
         sc.release()
 

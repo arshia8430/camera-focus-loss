@@ -282,3 +282,5 @@ def main():
     print(f"JSON: {Path(args.out).resolve()}")
 
 
+if __name__ == "__main__":
+    main()

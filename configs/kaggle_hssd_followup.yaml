@@ -1,4 +1,5 @@
 # Follow-up with full checkpoint evidence and a shorter all-objective T4 budget.
+thresholds_file: thresholds/default.yaml
 seed: 0
 image_size: 224
 output_dir: results/eval_kaggle_hssd_followup
@@ -53,8 +54,6 @@ evaluation:
     proposal_rounds: 5
     min_proposal_anchors: 2
     stratified: true
-    positive_depth_alignment_min: 0.65
-    negative_depth_alignment_max: 0.30
 
 optimization:
   enabled: true

@@ -115,11 +115,23 @@ class EvaluationConfig:
     max_samples: Optional[int] = None
     correlations: bool = True
     archive_scored_views: bool = False  # Include exact RGB, mask and depth inputs in the result archive.
+    human_threshold_profile: Optional[str] = None  # Optional learned view acceptability thresholds.
     sensitivity: SensitivityConfig = field(default_factory=SensitivityConfig)
     separability: SeparabilityConfig = field(default_factory=SeparabilityConfig)
     top_k: int = 10
     outlier_z_thresh: float = 2.5
     reference_pose_metric: str = "SE3-geo"
+
+
+@dataclass
+class PoseSuccessConfig:
+    """Physical camera recovery tolerances, independent of perceptual view acceptance."""
+
+    rotation_deg: float = 2.0
+    log_focal: float = 0.02
+    translation_fraction: float = 0.01
+    translation_fallback_m: float = 0.02
+    translation_m: Optional[float] = None  # If supplied, use this absolute threshold for every scene.
 
 
 @dataclass
@@ -141,6 +153,7 @@ class OptimizationConfig:
     image_backtracks: int = 3
     gradient_checks: bool = False
     gradient_check_eps: float = 0.001
+    pose_success: PoseSuccessConfig = field(default_factory=PoseSuccessConfig)
     pose_threshold_multipliers: List[float] = field(default_factory=lambda: [0.5, 1.0, 2.0])
     tune_learning_rates: bool = False
     tuning_rates: List[float] = field(default_factory=lambda: [0.005, 0.02, 0.05])
@@ -173,6 +186,7 @@ class EvalConfig:
     output_dir: str = "results/eval_benchmark"
     cache_dir: Optional[str] = None
     cache_enabled: bool = True
+    thresholds_source: Optional[str] = None  # Provenance only; resolved values are serialized below.
     datasets: List[str] = field(default_factory=lambda: ["synth"])
     dataset_options: Dict[str, DatasetOptions] = field(
         default_factory=lambda: {
@@ -228,6 +242,14 @@ class EvalConfig:
             raise ValueError("optimization.lr must be finite and positive")
         if not math.isfinite(opt.gradient_check_eps) or opt.gradient_check_eps <= 0:
             raise ValueError("gradient_check_eps must be finite and positive")
+        pose = opt.pose_success
+        for name, value in asdict(pose).items():
+            if name == "translation_m" and value is None:
+                continue
+            if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"pose_success.{name} must be finite and positive")
+        if pose.rotation_deg > 180:
+            raise ValueError("pose_success.rotation_deg must be at most 180 degrees")
         if (not opt.pose_threshold_multipliers or any(not math.isfinite(x) or x <= 0 for x in opt.pose_threshold_multipliers)
                 or len(set(opt.pose_threshold_multipliers)) != len(opt.pose_threshold_multipliers)):
             raise ValueError("pose_threshold_multipliers must contain distinct positive finite values")
@@ -244,6 +266,8 @@ class EvalConfig:
             raise ValueError("Sensitivity focal ratios must be finite and positive")
         if any(not math.isfinite(x) or x < 0 for x in ev.sensitivity.trans_steps_m + ev.sensitivity.rot_steps_deg):
             raise ValueError("Sensitivity translation and rotation magnitudes must be finite and nonnegative")
+        if not isinstance(ev.outlier_z_thresh, (int, float)) or not math.isfinite(ev.outlier_z_thresh) or ev.outlier_z_thresh <= 0:
+            raise ValueError("evaluation.outlier_z_thresh must be finite and positive")
         if not math.isfinite(self.metrics.boundary_tolerance_px) or self.metrics.boundary_tolerance_px < 0:
             raise ValueError("Boundary tolerance must be finite and nonnegative")
         clipstral_size = self.metrics.checkpoints.clipstral_image_size
@@ -294,6 +318,8 @@ def _merge_dataclass(cls, raw: Optional[Dict[str, Any]]):
         val = raw[name]
         if name == "checkpoints" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(CheckpointsConfig, val)
+        elif name == "pose_success" and isinstance(val, dict):
+            kwargs[name] = _merge_dataclass(PoseSuccessConfig, val)
         elif name == "sensitivity" and isinstance(val, dict):
             kwargs[name] = _merge_dataclass(SensitivityConfig, val)
         elif name == "separability" and isinstance(val, dict):
@@ -317,21 +343,73 @@ def _merge_dataclass(cls, raw: Optional[Dict[str, Any]]):
     return cls(**kwargs)
 
 
-def load_config(path: str | Path) -> EvalConfig:
-    """Load configuration from a YAML or JSON file."""
-    cfg_path = Path(path)
-    text = cfg_path.read_text(encoding="utf-8")
-    if cfg_path.suffix.lower() in {".yaml", ".yml"}:
+def _read_mapping(path: Path) -> Dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    if path.suffix.lower() in {".yaml", ".yml"}:
         import yaml
 
         raw = yaml.safe_load(text) or {}
-    elif cfg_path.suffix.lower() == ".json":
+    elif path.suffix.lower() == ".json":
         raw = json.loads(text) or {}
     else:
-        raise ValueError(f"Unsupported config format '{cfg_path.suffix}'; use .yaml, .yml, or .json")
+        raise ValueError(f"Unsupported config format '{path.suffix}'; use .yaml, .yml, or .json")
     if not isinstance(raw, dict):
         raise ValueError("Configuration root must be a mapping")
+    return raw
+
+
+def apply_threshold_config(cfg: EvalConfig, path: str | Path, _parents=()) -> None:
+    """Overlay only threshold settings; a human-study JSON profile may also be selected directly."""
+    path = Path(path).resolve()
+    if path in _parents:
+        raise ValueError(f"Circular threshold config inheritance: {path}")
+    raw = _read_mapping(path)
+    parent = raw.pop("extends", None)
+    if parent is not None:
+        if not isinstance(parent, str):
+            raise ValueError("Threshold config extends must be a file path")
+        apply_threshold_config(cfg, path.parent / parent, (*_parents, path))
+    if raw.get("version") == 1 and isinstance(raw.get("metrics"), dict):
+        cfg.evaluation.human_threshold_profile = str(path)
+    else:
+        allowed = {"pose_success", "separability", "boundary_tolerance_px", "outlier_z_thresh",
+                   "pose_threshold_multipliers", "human_threshold_profile"}
+        if unknown := raw.keys() - allowed:
+            raise ValueError(f"Unknown threshold settings: {', '.join(sorted(unknown))}")
+        if "pose_success" in raw:
+            if not isinstance(raw["pose_success"], dict):
+                raise ValueError("Threshold config pose_success must be a mapping")
+            cfg.optimization.pose_success = _merge_dataclass(PoseSuccessConfig, asdict(cfg.optimization.pose_success) | raw["pose_success"])
+        if "separability" in raw:
+            sep_thresholds = raw["separability"]
+            if not isinstance(sep_thresholds, dict) or any(not key.startswith(("positive_", "negative_")) for key in sep_thresholds):
+                raise ValueError("Threshold config separability must contain only positive/negative cutoff values")
+            cfg.evaluation.separability = _merge_dataclass(SeparabilityConfig, asdict(cfg.evaluation.separability) | sep_thresholds)
+        if "boundary_tolerance_px" in raw:
+            cfg.metrics.boundary_tolerance_px = raw["boundary_tolerance_px"]
+        if "outlier_z_thresh" in raw:
+            cfg.evaluation.outlier_z_thresh = raw["outlier_z_thresh"]
+        if "pose_threshold_multipliers" in raw:
+            cfg.optimization.pose_threshold_multipliers = raw["pose_threshold_multipliers"]
+        if "human_threshold_profile" in raw:
+            profile = raw["human_threshold_profile"]
+            if profile is not None and not isinstance(profile, str):
+                raise ValueError("human_threshold_profile must be a file path or null")
+            cfg.evaluation.human_threshold_profile = str((path.parent / profile).resolve()) if profile is not None else None
+    cfg.thresholds_source = str(path)
+    cfg.validate()
+
+
+def load_config(path: str | Path) -> EvalConfig:
+    """Load an experiment config and its optional threshold-only configuration."""
+    cfg_path = Path(path)
+    raw = _read_mapping(cfg_path)
+    thresholds_file = raw.pop("thresholds_file", None)
     cfg = _merge_dataclass(EvalConfig, raw)
+    if thresholds_file is not None:
+        if not isinstance(thresholds_file, str):
+            raise ValueError("thresholds_file must be a file path")
+        apply_threshold_config(cfg, cfg_path.parent / thresholds_file)
     cfg.validate()
     return cfg
 

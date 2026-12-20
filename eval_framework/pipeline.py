@@ -23,6 +23,8 @@ from eval_framework.evaluation import (
     summarize_separability,
 )
 from eval_framework.evaluation.optimization import paired_optimizer_comparisons, summarize_checkpoints
+from eval_framework.evaluation.human_alignment import (load_threshold_profile, apply_threshold_profile,
+                                                       validate_profile_metrics, summarize_threshold_predictions)
 from eval_framework.metrics import build_selected_metrics
 from eval_framework.metrics.base import MetricSpec
 from eval_framework.optimization import run_optimization_benchmark
@@ -114,10 +116,17 @@ def run_pipeline(
     out_root = Path(cfg.output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     save_config(cfg, out_root / "resolved_config.json")
+    human_profile = (load_threshold_profile(cfg.evaluation.human_threshold_profile, cfg.image_size)
+                     if cfg.evaluation.human_threshold_profile else None)
+    if human_profile is not None:
+        (out_root / "human_threshold_profile.json").write_text(json.dumps(human_profile, indent=2) + "\n")
     cache = CacheManager(cfg.resolved_cache_dir(), enabled=cfg.cache_enabled)
 
     base_cfg = cfg
     all_metrics = build_selected_metrics(cfg)
+    if human_profile is not None:
+        validate_profile_metrics(human_profile, cfg, all_metrics)
+    human_summary_frames = []
 
     dataset_statuses: List[Dict[str, Any]] = []
     cross_sep_frames: List[pd.DataFrame] = []
@@ -364,6 +373,24 @@ def run_pipeline(
         stage_coverage = {stage: _coverage_status(group.to_dict("records"))
                           for stage, group in coverage_df.groupby("stage")} if not coverage_df.empty else {}
 
+        # Optional human-aligned decisions supplement the independent reference labels.
+        if human_profile is not None:
+            human_frames = []
+            for stage, frame in (("pairs", df_pairs), ("sensitivity", df_sens),
+                                 ("separability", sep_pairs if cfg.evaluation.separability.enabled else pd.DataFrame()),
+                                 ("optimization", opt_res.get("trajectory", pd.DataFrame()))):
+                if frame.empty:
+                    continue
+                predictions = apply_threshold_profile(frame, human_profile)
+                if not predictions.empty:
+                    human_frames.append(predictions.assign(stage=stage))
+            if human_frames:
+                human_predictions = pd.concat(human_frames, ignore_index=True)
+                human_predictions.to_csv(ds_dir / "human_threshold_predictions.csv", index=False)
+                summary = summarize_threshold_predictions(human_predictions)
+                summary.to_csv(ds_dir / "human_threshold_summary.csv", index=False)
+                human_summary_frames.append(summary.assign(dataset=ds_name))
+
         # 4. Visual results & plots
         started = perf_counter()
         visual_cards: List[Dict[str, str]] = []
@@ -450,6 +477,7 @@ def run_pipeline(
             "metric_stage_coverage": stage_coverage,
             "stage_errors": stage_errors,
             "excluded_metrics": options.exclude_metrics,
+            "human_threshold_profile": str(cfg.evaluation.human_threshold_profile) if human_profile is not None else None,
             "gradient_check_status": ("disabled" if not cfg.optimization.enabled or not cfg.optimization.gradient_checks else
                                       "inapplicable" if not caps.get("differentiable_rgb") or
                                       not opt_res.get("gradient_checks_requested", False) else
@@ -479,6 +507,9 @@ def run_pipeline(
                                    ("unavailable" if cfg.evaluation.correlations else "disabled")),
             "reports": report_paths,
         }
+
+    if human_summary_frames:
+        pd.concat(human_summary_frames, ignore_index=True).to_csv(out_root / "cross_dataset_human_alignment.csv", index=False)
 
     # 6. Cross-dataset comparison report & plots
     cfg = base_cfg

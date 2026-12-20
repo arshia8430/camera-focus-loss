@@ -155,6 +155,35 @@ def test_config_files_load_and_roundtrip(tmp_path: Path):
     assert reloaded.metrics.region == cfg.metrics.region
 
 
+def test_threshold_config_inheritance_and_resolved_roundtrip(tmp_path):
+    from eval_framework.config import apply_threshold_config
+
+    default = load_config("configs/kaggle_hssd_followup.yaml")
+    assert default.optimization.pose_success.rotation_deg == 2.0
+    assert default.optimization.pose_success.translation_fraction == 0.01
+    assert default.optimization.pose_success.log_focal == 0.02
+    assert default.evaluation.separability.positive_depth_alignment_min == 0.65
+    assert default.evaluation.separability.negative_depth_alignment_max == 0.30
+    assert default.evaluation.human_threshold_profile is None
+    alt = tmp_path / "human_aligned.yaml"
+    alt.write_text(f"extends: {Path(default.thresholds_source)}\npose_success:\n  rotation_deg: 4.0\n  translation_m: 0.08\nseparability:\n  positive_depth_alignment_min: 0.75\nhuman_threshold_profile: final.json\n")
+    apply_threshold_config(default, alt)
+    assert default.optimization.pose_success.rotation_deg == 4.0
+    assert default.optimization.pose_success.translation_m == .08
+    assert default.optimization.pose_success.log_focal == .02
+    assert default.evaluation.separability.positive_depth_alignment_min == .75
+    assert default.evaluation.separability.negative_depth_alignment_max == .30
+    assert default.evaluation.human_threshold_profile == str(tmp_path / "final.json")
+    resolved = save_config(default, tmp_path / "resolved.json")
+    alt.unlink()
+    assert load_config(resolved).to_dict() == default.to_dict()
+    profile = tmp_path / "final.json"
+    profile.write_text(json.dumps({"version": 1, "metrics": {"Hard": {"threshold": .003, "direction": "<="}}}))
+    apply_threshold_config(default, profile)
+    assert default.optimization.pose_success.rotation_deg == 4.0
+    assert default.evaluation.human_threshold_profile == str(profile)
+
+
 def test_registry_aliases_and_selection():
     cfg = EvalConfig()
     metrics = build_selected_metrics(cfg)
@@ -393,6 +422,10 @@ def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
             "intergs": DatasetOptions(root=None),
         },
     )
+    profile_path = tmp_path / "human_profile.json"
+    profile_path.write_text(json.dumps({"version": 1, "image_size": 64, "max_acceptable_rating": 2,
+                                        "metrics": {"MSE": {"direction": "<=", "threshold": .01}}}))
+    cfg.evaluation.human_threshold_profile = str(profile_path)
     cfg.metrics.geometric = ["Hard", "SE3-geo"]  # Will gracefully report unavailable on CPU without CUDA/PyTorch3D
     cfg.metrics.image = ["MSE", "PSNR", "SSIM", "MS-SSIM"]
     cfg.metrics.perceptual = ["Perception Encoder"]  # Will gracefully report unavailable if perception_models missing
@@ -424,6 +457,11 @@ def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
         assert scored.candidate_view_file.map(lambda p: (ds_dir / p).is_file()).all()
         if filename != "pairs_metrics.csv":
             assert {"target_K_0", "candidate_R_0", "scene_units_per_metre"} <= set(scored)
+    human = pd.read_csv(ds_dir / "human_threshold_predictions.csv")
+    assert set(human.stage) == {"pairs", "sensitivity", "separability"}
+    assert set(human.metric) == {"MSE"}
+    assert human.human_aligned_acceptable.eq(human.score <= .01).all()
+    assert (tmp_path / "out" / "cross_dataset_human_alignment.csv").is_file()
     assert (ds_dir / "report.md").is_file()
     assert (ds_dir / "report.html").is_file()
     assert list((ds_dir / "visual_cards").glob("pair_*.png"))
@@ -511,6 +549,9 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     cfg.optimization.steps = 49
     cfg.optimization.snap_every = 20
     cfg.optimization.extra_snapshot_steps = [1, 5, 10, 100]
+    cfg.optimization.pose_success.rotation_deg = 3.0
+    cfg.optimization.pose_success.translation_m = .07
+    cfg.optimization.pose_success.log_focal = .04
     cfg.evaluation.archive_scored_views = True
     cfg.visualization.num_samples = 1
     manifest = run_pipeline(cfg, dataset_adapters={"mock_synth": LiveAdapter(options, image_size=32)})
@@ -525,6 +566,11 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     assert pairs.groupby("scene").size().tolist() == [6, 6]
     trace = pd.read_csv(root / "optimization_trajectory.csv")
     final = pd.read_csv(root / "optimization_final.csv")
+    assert final.rotation_threshold_deg.eq(3.0).all()
+    assert np.allclose(final.translation_threshold_m, .07)
+    assert final.log_focal_threshold.eq(.04).all()
+    expected_success = (final.rot_deg < 3.0) & (final.trans_m < .07) & (final.logf < .04)
+    assert final.pose_success.eq(expected_success).all()
     assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 1, 5, 10, 20, 40, 49]
     assert dataset["optimization_snapshot_steps"] == [0, 1, 5, 10, 20, 40, 49]
     assert (root / "optimization_checkpoint_summary.csv").is_file()

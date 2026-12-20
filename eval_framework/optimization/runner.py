@@ -114,6 +114,7 @@ def run_optimization_benchmark(
 ) -> Dict[str, Any]:
     """Run existing `optim.optimize` across selected losses and evaluate all metrics on recovered views."""
     opt_cfg = cfg.optimization
+    pose_thresholds = opt_cfg.pose_success
     if not opt_cfg.enabled:
         return {"status": "disabled", "reason": "optimization.enabled is false"}
 
@@ -126,7 +127,7 @@ def run_optimization_benchmark(
 
     try:
         import torch
-        from config import LOGF_T, ROT_T, TRANS_FRAC, dev
+        from config import dev
         from losses import LOSSES
         from optim import metrics_from_record, optimize
         from utils import pose_errors
@@ -224,8 +225,12 @@ def run_optimization_benchmark(
                                   for s in sc_samples]) for k in ("K", "R", "t")}
 
         t_cam, i_cam = batch("target_cam"), batch("initial_cam")
-        thr_t = (TRANS_FRAC * (t_cam["t"] - pts.mean(0)).norm(dim=1).clamp_min(1e-6)
-                 if pts is not None else torch.full_like(t_cam["t"][:, 0], 0.02 * sc.unit))
+        if pose_thresholds.translation_m is not None:
+            thr_t = torch.full_like(t_cam["t"][:, 0], pose_thresholds.translation_m * sc.unit)
+        elif pts is not None:
+            thr_t = pose_thresholds.translation_fraction * (t_cam["t"] - pts.mean(0)).norm(dim=1).clamp_min(1e-6)
+        else:
+            thr_t = torch.full_like(t_cam["t"][:, 0], pose_thresholds.translation_fallback_m * sc.unit)
 
         def renderer_camera(c):
             reference = sc_samples[0]["initial_cam"]["t"]
@@ -293,9 +298,9 @@ def run_optimization_benchmark(
 
             n_b = len(sc_samples)
             pose_succ = (
-                (pose_err["rot_deg"] < ROT_T)
+                (pose_err["rot_deg"] < pose_thresholds.rotation_deg)
                 & (pose_err["trans_m"] * sc.unit < thr_t.detach().cpu().numpy())
-                & (pose_err["logf"] < LOGF_T)
+                & (pose_err["logf"] < pose_thresholds.log_focal)
             )
             df_step = pd.DataFrame(
                 {
@@ -314,9 +319,9 @@ def run_optimization_benchmark(
                     "rot_deg": pose_err["rot_deg"],
                     "trans_m": pose_err["trans_m"],
                     "logf": pose_err["logf"],
-                    "rotation_threshold_deg": ROT_T,
+                    "rotation_threshold_deg": pose_thresholds.rotation_deg,
                     "translation_threshold_m": thr_t.detach().cpu().numpy() / sc.unit,
-                    "log_focal_threshold": LOGF_T,
+                    "log_focal_threshold": pose_thresholds.log_focal,
                     "scene_units_per_metre": sc.unit,
                 }
             )
@@ -427,7 +432,8 @@ def run_optimization_benchmark(
                 rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
                                translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
                                acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks,
-                               acceptance_subset_fn=guard, camera_trace=camera_trace)
+                               acceptance_subset_fn=guard, camera_trace=camera_trace,
+                               rotation_threshold_deg=pose_thresholds.rotation_deg, log_focal_threshold=pose_thresholds.log_focal)
             except (RuntimeError, ValueError) as exc:
                 skipped[opt_label].add(f"Scene {scene_id}: {type(exc).__name__}: {exc}")
                 continue
@@ -451,14 +457,14 @@ def run_optimization_benchmark(
                 "step": np.repeat(np.arange(opt_cfg.steps + 1), len(sc_samples)),
                 "objective_loss": objectives.ravel(),
                 "acceptance_loss": acceptance.ravel(),
-                "rot_deg": (rec[:, 0] * ROT_T).cpu().numpy().ravel(),
+                "rot_deg": (rec[:, 0] * pose_thresholds.rotation_deg).cpu().numpy().ravel(),
                 "trans_m": (rec[:, 1] * thr_t[None] / sc.unit).cpu().numpy().ravel(),
-                "logf": (rec[:, 2] * LOGF_T).cpu().numpy().ravel(),
+                "logf": (rec[:, 2] * pose_thresholds.log_focal).cpu().numpy().ravel(),
                 "normalized_pose_error": rec.max(dim=1).values.cpu().numpy().ravel(),
                 "pose_success": (rec.max(dim=1).values < 1).cpu().numpy().ravel(),
-                "rotation_threshold_deg": ROT_T,
+                "rotation_threshold_deg": pose_thresholds.rotation_deg,
                 "translation_threshold_m": np.tile(thr_t.cpu().numpy() / sc.unit, opt_cfg.steps + 1),
-                "log_focal_threshold": LOGF_T,
+                "log_focal_threshold": pose_thresholds.log_focal,
                 "difficulty": np.tile([s["difficulty"] for s in sc_samples], opt_cfg.steps + 1),
                 "initial_pose_success": np.tile(df_init["pose_success"].to_numpy(), opt_cfg.steps + 1),
             })

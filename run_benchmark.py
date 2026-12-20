@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from eval_framework.config import DatasetOptions, load_config
+from eval_framework.config import DatasetOptions, load_config, apply_threshold_config
 from eval_framework.pipeline import run_pipeline
 
 
@@ -31,6 +31,8 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=Path(__file__).with_name("configs") / "default.yaml",
                         help="Path to YAML or JSON config")
     parser.add_argument("--out", type=Path, default=None, help="Override output_dir from config")
+    parser.add_argument("--thresholds", type=Path, help="Use an alternative threshold YAML or human-alignment profile JSON")
+    parser.add_argument("--human-threshold-profile", type=Path, help="Apply calibrated human-view thresholds to scored metrics")
     parser.add_argument("--cache-dir", type=Path, default=None, help="Reuse an independent render and embedding cache directory")
     parser.add_argument("--datasets", nargs="+", default=None, help="Override datasets list from config")
     parser.add_argument("--intergs-root", type=Path, help="Override the local InteriorGS root")
@@ -41,10 +43,14 @@ def main() -> None:
 
     try:
         cfg = load_config(args.config)
+        if args.thresholds is not None:
+            apply_threshold_config(cfg, args.thresholds)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     if args.out is not None:
         cfg.output_dir = str(args.out)
+    if args.human_threshold_profile is not None:
+        cfg.evaluation.human_threshold_profile = str(args.human_threshold_profile)
     if args.cache_dir is not None:
         cfg.cache_dir = str(args.cache_dir)
     if args.datasets is not None:

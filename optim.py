@@ -58,7 +58,8 @@ def load_split(scenes):
 # ======================================================================================
 def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None,
              translation_scale=T_SCALE, objective_trace=None, acceptance_fn=None,
-             acceptance_trace=None, backtracks=3, acceptance_subset_fn=None, camera_trace=None):
+             acceptance_trace=None, backtracks=3, acceptance_subset_fn=None, camera_trace=None,
+             rotation_threshold_deg=ROT_T, log_focal_threshold=LOGF_T):
     """Optimise every camera of D independently (Adam + cosine LR) to match its GT camera under loss `fn`.
 
     Parameters per camera: translation offset dt (scaled by T_SCALE), rotation increment w (axis-angle) and log-focal lf.
@@ -94,7 +95,8 @@ def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=Non
                 camera_trace.append(captured)
         with torch.no_grad():
             e = pose_errors(c, gt)
-            comp = torch.stack([e["rot_deg"] / ROT_T, e["trans"] / D["thr_t"], e["logf"] / LOGF_T])
+            comp = torch.stack([e["rot_deg"] / rotation_threshold_deg, e["trans"] / D["thr_t"],
+                                e["logf"] / log_focal_threshold])
             rec.append(torch.nan_to_num(comp, nan=1e6, posinf=1e6, neginf=1e6))
         if acceptance_fn is not None:
             with torch.no_grad():

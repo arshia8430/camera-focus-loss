@@ -235,255 +235,358 @@ def load_points_file(path, scene_name):
 
     return scene_name, views
 
-
 def build_app(args, ex):
     import gradio as gr
 
     scene_name, views = load_points_file(args.points, args.name)
     cameras = load_cameras(args.cams)
 
-    # Keys are original indices into cams.json, not positions in a filtered list.
-    gt_keys = sorted(views.keys(), key=lambda x: int(x))
-    invalid = [k for k in gt_keys if int(k) < 0 or int(k) >= len(cameras)]
+    gt_keys = sorted(views.keys(), key=int)
+    invalid = [
+        k for k in gt_keys
+        if int(k) < 0 or int(k) >= len(cameras)
+    ]
     if invalid:
-        raise ValueError(
-            f"Invalid gt_idx values in points JSON: {invalid}. "
-            f"cams.json contains {len(cameras)} cameras."
-        )
+        raise ValueError(f"Invalid GT indices: {invalid}")
 
     output_path = Path(args.out)
-    if output_path.exists() and not args.redo:
-        with output_path.open("r", encoding="utf-8") as f:
-            results = json.load(f)
-        if not isinstance(results, list):
-            raise ValueError(
-                f"{output_path} must contain a JSON list (pairs format). "
-                "Use another --out path or --redo."
-            )
-    else:
-        results = []
-
-    done = {str(item["gt_idx"]) for item in results if "gt_idx" in item}
-    todo = [k for k in gt_keys if k not in done]
-    if done:
-        print(
-            f"Already saved GTs skipped: {sorted(done, key=int)} "
-            "(use --redo to start over)", flush=True
-        )
-    if not todo:
-        print(f"Nothing to do: all GT views are already saved in {output_path}.")
-        return None
-
     data = RenderedCameras(args, ex)
-    app = SimpleNamespace(
-        gi=0, selected=[], order=[], sort=SORTS[0], td=None, rd=None
-    )
 
-    def current_key():
-        return todo[app.gi] if app.gi < len(todo) else None
-
-    def prepare_candidates():
-        key = current_key()
-        if key is None:
-            app.order = []
-            return
-        gt = int(key)
-        app.td, app.rd = relative_to(data.c2w, gt)
-        candidates = [i for i in range(len(cameras)) if i != gt]
-        if app.sort == SORTS[1]:
-            candidates.sort(key=lambda i: (app.td[i], i))
-        elif app.sort == SORTS[2]:
-            candidates.sort(key=lambda i: (app.rd[i], i))
-        app.order = candidates
+    app = SimpleNamespace(scenarios=[], td=None, rd=None)
 
     def fov_deg(idx):
-        return math.degrees(float(cameras[idx]["fov_y"]))
+        return math.degrees(float(cameras[int(idx)]["fov_y"]))
 
-    def selected_markdown():
-        if not app.selected:
-            return "_No samples added for this GT yet._"
-        rows = [
-            "| src_idx | trans_dist | rot_deg | fov_y (deg) |",
-            "|---:|---:|---:|---:|"
+    def camera_label(idx, prefix="Cam"):
+        return (
+            f"{prefix} {idx} | "
+            f"FOV {fov_deg(idx):.1f}°"
+        )
+
+    def gt_choices():
+        return [
+            (camera_label(int(k), "GT"), int(k))
+            for k in gt_keys
         ]
-        for idx in app.selected:
-            rows.append(
-                f"| {idx} | {app.td[idx]:.4f} | "
-                f"{app.rd[idx]:.2f} | {fov_deg(idx):.1f} |"
+
+    def src_choices(gt_idx):
+        gt_idx = int(gt_idx)
+        return [
+            (camera_label(i, "SRC"), i)
+            for i in range(len(cameras))
+            if i != gt_idx
+        ]
+
+    def points_for(gt_idx):
+        return np.asarray(
+            views[str(int(gt_idx))]["points_scene"],
+            dtype=np.float64
+        )
+
+    def preview(gt_idx, src_idx):
+        if gt_idx is None or src_idx is None:
+            return None, "Select both a GT camera and a sample camera."
+
+        gt_idx = int(gt_idx)
+        src_idx = int(src_idx)
+
+        if gt_idx not in [int(k) for k in gt_keys]:
+            return None, f"GT camera {gt_idx} has no saved 3D points."
+
+        if gt_idx == src_idx:
+            return None, "GT and sample cameras must be different."
+
+        points = points_for(gt_idx)
+
+        gt_image, gt_visible = data.draw(
+            gt_idx, points, f"GT {gt_idx}"
+        )
+        src_image, src_visible = data.draw(
+            src_idx, points, f"SRC {src_idx}"
+        )
+
+        combined = np.concatenate(
+            [gt_image, src_image], axis=1
+        )
+
+        td, rd = relative_to(data.c2w, gt_idx)
+
+        info = (
+            f"### Current scenario\n"
+            f"- **GT:** {gt_idx} | FOV {fov_deg(gt_idx):.1f}°\n"
+            f"- **Sample:** {src_idx} | "
+            f"FOV {fov_deg(src_idx):.1f}°\n"
+            f"- **Translation distance:** {td[src_idx]:.4f}\n"
+            f"- **Rotation difference:** {rd[src_idx]:.2f}°\n"
+            f"- **Points visible in GT:** "
+            f"{gt_visible}/{len(points)}\n"
+            f"- **Points visible in Sample:** "
+            f"{src_visible}/{len(points)}\n\n"
+            "The same 3D world-space points are projected into both views."
+        )
+
+        return combined, info
+
+    def on_gt_change(gt_idx):
+        choices = src_choices(gt_idx)
+        src_idx = choices[0][1] if choices else None
+        image, info = preview(gt_idx, src_idx)
+
+        return (
+            gr.update(choices=choices, value=src_idx),
+            image,
+            info
+        )
+
+    def on_src_change(gt_idx, src_idx):
+        image, info = preview(gt_idx, src_idx)
+        return image, info
+
+    def scenario_choices():
+        return [
+            (
+                f"#{i + 1} | GT {s['gt_idx']} → SRC {s['src_idx']}",
+                i
             )
+            for i, s in enumerate(app.scenarios)
+        ]
+
+    def scenario_summary():
+        if not app.scenarios:
+            return "No scenarios added yet."
+
+        rows = [
+            "| # | GT | Sample | Translation | Rotation |",
+            "|---:|---:|---:|---:|---:|"
+        ]
+
+        for i, s in enumerate(app.scenarios, start=1):
+            rows.append(
+                f"| {i} | {s['gt_idx']} | {s['src_idx']} | "
+                f"{s['trans_dist']:.4f} | {s['rot_deg']:.2f}° |"
+            )
+
         return "\n".join(rows)
 
-    def status(pos, visible=None, extra=""):
-        key = current_key()
-        if key is None:
-            return f"**All done.** Output: `{output_path}`"
-        gt = int(key)
-        candidate = app.order[int(np.clip(pos, 0, len(app.order) - 1))]
-        n_points = len(views[key]["points_scene"])
-        visible_text = (
-            f" · visible in candidate: **{visible}/{n_points}**"
-            if visible is not None else ""
-        )
-        old = (
-            f"  \nPreviously selected src indices: "
-            f"{sorted(set(p['src_idx'] for p in results if p.get('gt_idx') == gt))}"
-            if results else ""
-        )
-        msg = (
-            f"**GT {app.gi + 1}/{len(todo)} — gt_idx {gt}** "
-            f"(fov {fov_deg(gt):.1f}°)  \n"
-            f"Candidate **src_idx {candidate}** "
-            f"(fov {fov_deg(candidate):.1f}°) · "
-            f"translation {app.td[candidate]:.4f} · "
-            f"rotation {app.rd[candidate]:.2f}°"
-            f"{visible_text}"
-        )
-        if candidate in app.selected:
-            msg += " · **ALREADY ADDED**"
-        return msg + old + (f"  \n\n{extra}" if extra else "")
+    def add_scenario(gt_idx, src_idx):
+        if gt_idx is None or src_idx is None:
+            return (
+                scenario_summary(),
+                gr.update(choices=scenario_choices(), value=None),
+                "Select both cameras first."
+            )
 
-    def render_view(pos, extra=""):
-        key = current_key()
-        if key is None:
-            blank = np.full((args.res, args.res * 2, 3), 190, np.uint8)
-            return blank, "**All done.**", selected_markdown(), gr.update()
+        gt_idx = int(gt_idx)
+        src_idx = int(src_idx)
 
-        pos = int(np.clip(pos, 0, len(app.order) - 1))
-        gt = int(key)
-        src = app.order[pos]
-        points = np.asarray(views[key]["points_scene"], dtype=np.float64)
+        if gt_idx == src_idx:
+            return (
+                scenario_summary(),
+                gr.update(choices=scenario_choices(), value=None),
+                "GT and sample must be different."
+            )
 
-        # Crucial: use the same picked world points in both camera projections.
-        gt_image, gt_visible = data.draw(gt, points, f"GT cam {gt}")
-        src_image, src_visible = data.draw(src, points, f"SRC cam {src}")
-        combined = np.concatenate([gt_image, src_image], axis=1)
+        if str(gt_idx) not in views:
+            return (
+                scenario_summary(),
+                gr.update(choices=scenario_choices(), value=None),
+                f"No 3D points are available for GT {gt_idx}."
+            )
 
-        info = status(pos, src_visible, extra)
-        info += f"  \nPoints visible in GT: **{gt_visible}/{len(points)}**"
-        return combined, info, selected_markdown(), gr.update()
+        td, rd = relative_to(data.c2w, gt_idx)
+        rec = views[str(gt_idx)]
 
-    def slider_update():
-        return gr.update(
-            minimum=0,
-            maximum=max(0, len(app.order) - 1),
-            value=0,
-            step=1
+        scenario = {
+            "gt_idx": gt_idx,
+            "src_idx": src_idx,
+            "trans_dist": float(td[src_idx]),
+            "rot_deg": float(rd[src_idx]),
+            "gt": {
+                "c2w": cameras[gt_idx]["c2w"],
+                "fov_y": cameras[gt_idx]["fov_y"]
+            },
+            "src": {
+                "c2w": cameras[src_idx]["c2w"],
+                "fov_y": cameras[src_idx]["fov_y"]
+            },
+            "points_ply": rec["points_ply"],
+            "points_scene": rec["points_scene"],
+            "center_ply": rec["center_ply"],
+            "radius_ply": rec["radius_ply"]
+        }
+
+        app.scenarios.append(scenario)
+        choices = scenario_choices()
+
+        message = (
+            f"Added scenario #{len(app.scenarios)}: "
+            f"GT {gt_idx} → SRC {src_idx}."
         )
 
-    def on_sort(mode, pos):
-        old_cam = app.order[int(pos)] if app.order else None
-        app.sort = mode
-        prepare_candidates()
-        new_pos = app.order.index(old_cam) if old_cam in app.order else 0
-        image, info, chosen, _ = render_view(new_pos)
-        return image, info, chosen, gr.update(value=new_pos)
+        return (
+            scenario_summary(),
+            gr.update(
+                choices=choices,
+                value=len(app.scenarios) - 1
+            ),
+            message
+        )
 
-    def on_add(pos):
-        if app.order:
-            src = app.order[int(np.clip(pos, 0, len(app.order) - 1))]
-            if src not in app.selected:
-                app.selected.append(src)
-        return render_view(pos)
+    def remove_scenario(selected_idx):
+        if selected_idx is None:
+            return (
+                scenario_summary(),
+                gr.update(choices=scenario_choices(), value=None),
+                "Select a scenario to remove."
+            )
 
-    def on_remove(pos):
-        if app.selected:
-            app.selected.pop()
-        return render_view(pos)
+        selected_idx = int(selected_idx)
 
-    def advance():
-        app.gi += 1
-        app.selected = []
-        prepare_candidates()
+        if not 0 <= selected_idx < len(app.scenarios):
+            return (
+                scenario_summary(),
+                gr.update(choices=scenario_choices(), value=None),
+                "Invalid scenario selection."
+            )
 
-    def on_save(pos):
-        key = current_key()
-        if key is None:
-            return render_view(0)
-        if not app.selected:
-            return render_view(pos, "Add at least one sample before saving.")
+        removed = app.scenarios.pop(selected_idx)
+        choices = scenario_choices()
 
-        gt = int(key)
-        rec = views[key]
-        for src in app.selected:
-            results.append({
-                "gt_idx": gt,
-                "src_idx": int(src),
-                "trans_dist": float(app.td[src]),
-                "rot_deg": float(app.rd[src]),
-                "gt": {
-                    "c2w": cameras[gt]["c2w"],
-                    "fov_y": cameras[gt]["fov_y"]
-                },
-                "src": {
-                    "c2w": cameras[src]["c2w"],
-                    "fov_y": cameras[src]["fov_y"]
-                },
-                "points_ply": rec["points_ply"],
-                "points_scene": rec["points_scene"],
-                "center_ply": rec["center_ply"],
-                "radius_ply": rec["radius_ply"]
-            })
+        new_value = (
+            min(selected_idx, len(app.scenarios) - 1)
+            if app.scenarios else None
+        )
+
+        return (
+            scenario_summary(),
+            gr.update(choices=choices, value=new_value),
+            f"Removed GT {removed['gt_idx']} → SRC {removed['src_idx']}."
+        )
+
+    def save_all():
+        if not app.scenarios:
+            return "Nothing to save. Add at least one scenario first."
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+        tmp = output_path.with_suffix(
+            output_path.suffix + ".tmp"
+        )
+
         with tmp.open("w", encoding="utf-8") as f:
-            json.dump(results, f, indent=2)
+            json.dump(app.scenarios, f, indent=2)
+
         tmp.replace(output_path)
 
-        n_saved = len(app.selected)
-        advance()
-        image, info, chosen, _ = render_view(
-            0, f"Saved {n_saved} pair(s) for gt_idx {gt}."
+        return (
+            f"Saved **{len(app.scenarios)} scenarios** to "
+            f"`{output_path.resolve()}`."
         )
-        return image, info, chosen, slider_update()
 
-    def on_skip(pos):
-        skipped_gt = current_key()
-        advance()
-        image, info, chosen, _ = render_view(
-            0, f"Skipped gt_idx {skipped_gt}; no pairs were written for it."
-        )
-        return image, info, chosen, slider_update()
+    initial_gt = int(gt_keys[0])
+    initial_src = next(
+        i for i in range(len(cameras)) if i != initial_gt
+    ) if len(cameras) > 1 else None
 
-    prepare_candidates()
-    with gr.Blocks(title="Choose sample cameras") as demo:
+    with gr.Blocks(title="Camera Scenario Builder") as demo:
         gr.Markdown(
-            "## Choose source cameras for each GT view\n"
-            "The **left** panel is the GT camera with the picked 3D points "
-            "projected onto it. The **right** panel is the current candidate "
-            "camera with those **same world-space points** projected into it. "
-            "Point colours and numbers correspond between the two panels."
+            "# Camera Scenario Builder\n"
+            "Choose any GT camera with saved 3D points and any "
+            "different source camera. Add as many pairs as you need, "
+            "then save them all into one JSON file."
         )
-        image = gr.Image(
-            type="numpy", interactive=False, label="GT view | candidate source view"
-        )
-        info = gr.Markdown()
-        slider = gr.Slider(
-            minimum=0, maximum=max(0, len(app.order) - 1),
-            value=0, step=1, label="Candidate camera"
-        )
-        sort = gr.Radio(
-            choices=SORTS, value=SORTS[0], label="Sort candidates by"
-        )
-        with gr.Row():
-            add_btn = gr.Button("Add this sample", variant="secondary")
-            remove_btn = gr.Button("Remove last sample")
-        with gr.Row():
-            save_btn = gr.Button("Save GT & next", variant="primary")
-            skip_btn = gr.Button("Skip GT")
-        chosen = gr.Markdown()
 
-        outputs = [image, info, chosen, slider]
-        demo.load(lambda: render_view(0), None, outputs)
-        slider.change(render_view, slider, outputs)
-        sort.change(on_sort, [sort, slider], outputs)
-        add_btn.click(on_add, slider, outputs)
-        remove_btn.click(on_remove, slider, outputs)
-        save_btn.click(on_save, slider, outputs)
-        skip_btn.click(on_skip, slider, outputs)
+        with gr.Row():
+            with gr.Column(scale=1):
+                gt_dropdown = gr.Dropdown(
+                    choices=gt_choices(),
+                    value=initial_gt,
+                    label="GT Camera",
+                    interactive=True
+                )
+
+                src_dropdown = gr.Dropdown(
+                    choices=src_choices(initial_gt),
+                    value=initial_src,
+                    label="Sample / Source Camera",
+                    interactive=True
+                )
+
+                add_btn = gr.Button(
+                    "Add Scenario",
+                    variant="primary"
+                )
+
+                status = gr.Markdown(
+                    "Choose cameras and preview the pair."
+                )
+
+            with gr.Column(scale=2):
+                image = gr.Image(
+                    type="numpy",
+                    interactive=False,
+                    label="GT (left) | Sample (right)"
+                )
+
+        gr.Markdown("## Scenario collection")
+
+        summary = gr.Markdown(
+            "No scenarios added yet."
+        )
+
+        with gr.Row():
+            scenario_dropdown = gr.Dropdown(
+                choices=[],
+                value=None,
+                label="Scenario to remove",
+                interactive=True
+            )
+            remove_btn = gr.Button("Remove Selected")
+
+        with gr.Row():
+            save_btn = gr.Button(
+                "Save All Scenarios to JSON",
+                variant="primary"
+            )
+
+        save_status = gr.Markdown()
+
+        gt_dropdown.change(
+            fn=on_gt_change,
+            inputs=[gt_dropdown],
+            outputs=[src_dropdown, image, status]
+        )
+
+        src_dropdown.change(
+            fn=on_src_change,
+            inputs=[gt_dropdown, src_dropdown],
+            outputs=[image, status]
+        )
+
+        add_btn.click(
+            fn=add_scenario,
+            inputs=[gt_dropdown, src_dropdown],
+            outputs=[summary, scenario_dropdown, save_status]
+        )
+
+        remove_btn.click(
+            fn=remove_scenario,
+            inputs=[scenario_dropdown],
+            outputs=[summary, scenario_dropdown, save_status]
+        )
+
+        save_btn.click(
+            fn=save_all,
+            inputs=[],
+            outputs=[save_status]
+        )
+
+        demo.load(
+            fn=preview,
+            inputs=[gt_dropdown, src_dropdown],
+            outputs=[image, status]
+        )
 
     return demo
-
 
 def main():
     parser = argparse.ArgumentParser(

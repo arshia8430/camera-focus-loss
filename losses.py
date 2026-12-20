@@ -15,6 +15,11 @@ P_CORN = torch.tensor([[0, IMG - 1, IMG - 1, 0], [0, 0, IMG - 1, IMG - 1], [1, 1
                       dtype=torch.float32, device=dev)
 
 
+# Reference points on the 3x3 split of the image: the four inner grid corners (IMG/3, 2*IMG/3), same order as P_CORN
+_a, _b = IMG / 3.0, 2.0 * IMG / 3.0
+P_THIRD = torch.tensor([[_a, _b, _b, _a], [_a, _a, _b, _b], [1, 1, 1, 1]], dtype=torch.float32, device=dev)
+
+
 def _grid_pix(G):
     u = torch.linspace(0, IMG - 1, G, device=dev)
     uu, vv = torch.meshgrid(u, u, indexing="xy")
@@ -38,20 +43,20 @@ def focus_points(cam, P=P_CORN, zf=1.0):
     return cam["t"][:, :, None] + zf * Rq, Rq / q.norm(dim=1, keepdim=True)
 
 
-def loss_hard(cam, tgt, zf=1.0):
-    A, _ = focus_points(cam, zf=zf)
-    B, _ = focus_points(tgt, zf=zf)
+def loss_hard(cam, tgt, zf=1.0, P=P_CORN):
+    A, _ = focus_points(cam, P, zf)
+    B, _ = focus_points(tgt, P, zf)
     return ((A - B) ** 2).mean((1, 2))
 
 
-def loss_dir(cam, tgt):
-    _, d = focus_points(cam)
-    _, ds = focus_points(tgt)
+def loss_dir(cam, tgt, P=P_CORN):
+    _, d = focus_points(cam, P)
+    _, ds = focus_points(tgt, P)
     return ((d - ds) ** 2).mean((1, 2))
 
 
-def loss_soft(cam, tgt, zf=1.0, sigma=1.0):
-    return loss_hard(cam, tgt, zf) + sigma ** 2 / 2 * loss_dir(cam, tgt)
+def loss_soft(cam, tgt, zf=1.0, sigma=1.0, P=P_CORN):
+    return loss_hard(cam, tgt, zf, P) + sigma ** 2 / 2 * loss_dir(cam, tgt, P)
 
 
 def loss_soft_sqrt(cam, tgt, zf=1.0, sigma=1.0):
@@ -71,25 +76,28 @@ def loss_soft_numeric(cam, tgt, zf, sigma, n=4001):
     return (num / torch.trapz(w, s)).sum(1) / 12
 
 
-def make_softgrid(rho, zf=1.0, sigma=4.0, n=5, trunc=2.0, inward=False, root=False):
-    """Soft loss averaged over a Gaussian pixel grid around each image corner. rho = Gaussian width in pixels."""
+def make_softgrid(rho, zf=1.0, sigma=4.0, n=5, trunc=2.0, inward=False, root=False, centers=None):
+    """Soft loss averaged over a Gaussian pixel grid around each reference point. rho = Gaussian width in pixels.
+
+    centers: homogeneous pixel centres, (3,4) (shared by all cameras) or (B,3,4) (one set per camera/pair);
+    default = the four image corners."""
+    centers = P_CORN if centers is None else centers
+    c = centers if centers.dim() == 3 else centers[None]         # (1 or B, 3, 4)
     off = torch.linspace(-trunc * rho, trunc * rho, n, device=dev)
     ox, oy = torch.meshgrid(off, off, indexing="xy")
     ox, oy = ox.flatten(), oy.flatten()
     w = torch.exp(-(ox ** 2 + oy ** 2) / (2 * rho ** 2))
-    w = w / w.sum()                                              # Gaussian weights, sum = 1 per corner
-    pix, wts = [], []
-    for i in range(4):
-        cu, cv = float(P_CORN[0, i]), float(P_CORN[1, i])
-        if inward:                                               # fold the offsets towards the image centre
-            sx = 1.0 if cu < IMG / 2 else -1.0
-            sy = 1.0 if cv < IMG / 2 else -1.0
-            dx, dy = sx * ox.abs(), sy * oy.abs()
-        else:
-            dx, dy = ox, oy
-        pix.append(torch.stack([cu + dx, cv + dy, torch.ones_like(dx)]))
-        wts.append(w / 4)
-    Pg, om = torch.cat(pix, 1), torch.cat(wts)                   # (3, 4G), (4G,) with sum(om) = 1
+    w = w / w.sum()                                              # Gaussian weights, sum = 1 per reference point
+    cu, cv = c[:, 0, :, None], c[:, 1, :, None]                  # (b,4,1)
+    if inward:                                                   # fold the offsets towards the image centre
+        sx = torch.where(cu < IMG / 2, 1.0, -1.0)
+        sy = torch.where(cv < IMG / 2, 1.0, -1.0)
+        dx, dy = sx * ox.abs()[None, None], sy * oy.abs()[None, None]
+    else:
+        dx, dy = ox[None, None], oy[None, None]
+    u, v = (cu + dx).flatten(1), (cv + dy).flatten(1)            # (b, 4G)
+    Pg = torch.stack([u, v, torch.ones_like(u)], 1)              # (b, 3, 4G)
+    om = torch.cat([w / 4] * 4)                                  # (4G,) with sum = 1
 
     def fn(cam, tgt, ctx=None):
         A, da = focus_points(cam, Pg, zf)
@@ -160,18 +168,34 @@ def loss_reproj(cam, tgt, ctx):
 # ======================================================================================
 # Registry
 # ======================================================================================
+LOSS_PARAMS = {}      # loss name -> dict(kind, zf, sigma, rho): lets us rebuild Hard / Soft / SoftGrid for other reference pixels
+
+
+def with_ref_pixels(name, P):
+    """The loss `name` (Hard / Soft / SoftGrid only) evaluated at reference pixels P: (3,4) or (B,3,4) homogeneous."""
+    p = LOSS_PARAMS[name]
+    if p["kind"] == "hard":
+        return lambda c, t, x=None: loss_hard(c, t, p["zf"], P)
+    if p["kind"] == "soft":
+        return lambda c, t, x=None: loss_soft(c, t, p["zf"], p["sigma"], P)
+    return make_softgrid(p["rho"], p["zf"], p["sigma"], centers=P)
+
+
 def build_losses():
     """name -> (fn, group). Grids come from config.py."""
     L = {}
     for zf in ZF_HARD:
         L[f"Hard(zf={zf})"] = (lambda c, t, x=None, zf=zf: loss_hard(c, t, zf), "ours-hard")
+        LOSS_PARAMS[f"Hard(zf={zf})"] = dict(kind="hard", zf=zf)
     for zf in ZF_SOFT:
         for sg in SIGMAS:
             L[f"Soft(zf={zf},s={sg})"] = (lambda c, t, x=None, zf=zf, sg=sg: loss_soft(c, t, zf, sg), "ours-soft")
+            LOSS_PARAMS[f"Soft(zf={zf},s={sg})"] = dict(kind="soft", zf=zf, sigma=sg)
     for zf in SG_ZF:
         for sg in SG_SIG:
             for rho in SG_RHO:
                 L[f"SoftGrid(zf={zf},s={sg},r={rho})"] = (make_softgrid(rho, zf, sg), "ours-softgrid")
+                LOSS_PARAMS[f"SoftGrid(zf={zf},s={sg},r={rho})"] = dict(kind="softgrid", zf=zf, sigma=sg, rho=rho)
     L["Dir-only"] = (lambda c, t, x=None: loss_dir(c, t), "ablation")
     L["P-MSE"] = (lambda c, t, x=None: loss_pmse(c, t, x), "baseline")
     L["PoseNet(b=10)"] = (lambda c, t, x=None: loss_posenet(c, t, x, 10.), "baseline")

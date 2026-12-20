@@ -98,10 +98,13 @@ def quat_pair(cam, tgt):
 
 
 def rays_cam(K, P):
-    """K^{-1} P for homogeneous pixels P (3,N) -> (B,3,N) rays in the camera frame."""
+    """K^{-1} P for homogeneous pixels -> (B,3,N) rays in the camera frame.
+
+    P is (3,N) (the same pixels for every camera) or (B,3,N) / (1,3,N) (one pixel set per camera)."""
+    P = P[None] if P.dim() == 2 else P
     fx, fy, cx, cy = K[:, 0, 0, None], K[:, 1, 1, None], K[:, 0, 2, None], K[:, 1, 2, None]
-    return torch.stack([(P[0][None] - cx) / fx, (P[1][None] - cy) / fy,
-                        torch.ones_like(P[0])[None].expand(K.shape[0], -1)], 1)
+    return torch.stack([(P[:, 0] - cx) / fx, (P[:, 1] - cy) / fy,
+                        torch.ones_like(P[:, 0]).expand(K.shape[0], -1)], 1)
 
 
 def project(cam, X):

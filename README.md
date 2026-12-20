@@ -5,6 +5,7 @@ This repository tests whether the geometry of a camera’s viewing rays improves
 - [Focus geometry and loss definitions](documents/METHOD.md) explains the equations, camera conventions, and what the four points capture.
 - [Experiments and evidence](documents/EXPERIMENTS.md) maps the code and data flow, interprets the available results, and documents reproducibility issues.
 - [گزارش وضعیت چارچوب و انتخاب دیتاست‌ها](documents/FRAMEWORK_STATUS_FA.md) summarizes current benchmark results, dataset suitability, and the next research steps in Persian.
+- [Human-view threshold alignment](documents/HUMAN_THRESHOLD_ALIGNMENT.md) explains the perception study, learned metric cutoffs, and how to apply the calibration to saved benchmarks.
 
 ## Running the experiments
 
@@ -30,7 +31,7 @@ python run_benchmark.py --config configs/default.yaml --out results/benchmark_fu
 python run_benchmark.py --config configs/multi_dataset.yaml --intergs-root /path/to/InteriorGS --out results/benchmark_multi
 ```
 
-Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, analyses, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
+Select datasets, metric categories, optimizer objectives, and visualizations in YAML or JSON. The current Kaggle configurations use [configs/thresholds/default.yaml](configs/thresholds/default.yaml) for acceptance cutoffs and pose recovery tolerances. Select a different `thresholds_file` in the experiment YAML or pass `--thresholds`; a new threshold file can inherit the default using `extends: default.yaml`. Each run writes a manifest, resolved configuration, per-dataset CSVs and reports, and cross-dataset comparisons. Use `--strict` to make unavailable selected datasets, metrics, analyses, or optimizers fail the command. Open `cross_dataset_report.html` to navigate the results.
 
 | Configuration | Purpose | Evaluation scenes | Pair budget | Optimization |
 | --- | --- | --- | --- | --- |

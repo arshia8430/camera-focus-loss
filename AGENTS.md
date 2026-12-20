@@ -13,6 +13,9 @@ Start with [the method](documents/METHOD.md) and [the experiment guide](document
 - PE and DINO cosine similarities measure agreement between RGB embeddings. Use pose errors for camera-parameter accuracy and mask metrics for pixel overlap.
 - Compare methods on the same scenes, frames, initial cameras, and checkpoints. Report the dataset and split, scene and sample counts, optimization steps, learning rates, thresholds, loss settings, and metric directions. For comparative claims, tune on scenes separate from evaluation. Use smoke tests to verify that the pipeline runs.
 
+- Select framework threshold settings with `thresholds_file`; the current Kaggle default is `configs/thresholds/default.yaml`. Use the resolved configuration for reproducibility and preserve existing legacy experiment defaults.
+- Human-view acceptability saved by `scripts.run_human_alignment` uses the independently rated study stimuli. Keep its threshold profiles separate from pose recovery and independent separability reference labels. Treat single-scene or incomplete-rater calibration as preliminary and retain held-out block and participant validation.
+
 ## Experiments
 
 - `scripts/run_all.sh` runs sanity checks and Experiments 1–5 on HSSD. `exp6.py` writes Experiment 7 and reads the earlier caches. Experiment 8 builds its own procedural rooms and has separate tuning and evaluation stages.

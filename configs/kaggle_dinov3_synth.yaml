@@ -1,5 +1,6 @@
 # Complete the missing DINOv3 pair, ranking, sensitivity, and separability scores
 # on the same synthetic scene seeds and sampling protocol as the broad run.
+thresholds_file: thresholds/default.yaml
 seed: 0
 image_size: 224
 output_dir: results/eval_dinov3_synth
@@ -30,8 +31,6 @@ evaluation:
     proposal_rounds: 5
     min_proposal_anchors: 2
     stratified: true
-    positive_depth_alignment_min: 0.65
-    negative_depth_alignment_max: 0.30
 optimization:
   enabled: false
 visualization:

@@ -1,0 +1,27 @@
+# Existing thresholds from the comprehensive Kaggle experiment.
+# Camera recovery and view acceptance can be configured independently.
+pose_success:
+  rotation_deg: 2.0
+  log_focal: 0.02
+  translation_fraction: 0.01
+  translation_fallback_m: 0.02
+  translation_m: null # Optional fixed translation tolerance, in metres.
+
+separability:
+  positive_miou_min: 0.35
+  negative_miou_max: 0.10
+  positive_depth_alignment_min: 0.65
+  negative_depth_alignment_max: 0.30
+  positive_rot_deg_max: 12.0
+  negative_rot_deg_min: 35.0
+  positive_trans_m_max: 0.45
+  negative_trans_m_min: 1.20
+  positive_logf_max: 0.10
+  negative_logf_min: 0.40
+
+boundary_tolerance_px: 2.0
+outlier_z_thresh: 2.5
+pose_threshold_multipliers: [0.5, 1.0, 2.0]
+
+# Add the final human threshold profile after all four participants finish.
+human_threshold_profile: null

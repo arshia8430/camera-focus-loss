@@ -9,6 +9,13 @@ def mesh_source_identity(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:20]
 
 
+def overflow_safe_bin_capacity(face_count):
+    """A near-plane-clipped triangle can generate at most two triangles."""
+    if face_count <= 0:
+        raise ValueError("A mesh must have at least one face")
+    return max(10000, 2 * int(face_count))
+
+
 def resize_view_tensor(tensor, size, mode):
     import torch.nn.functional as F
 

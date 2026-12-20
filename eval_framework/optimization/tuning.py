@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -24,6 +25,7 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
         return {}, pd.DataFrame(), "unavailable", {"reason": "No disjoint tuning scenes configured"}
     bundles, errors = {}, {}
     for sid in ids:
+        handle = None
         try:
             handle = adapter.load_scene(sid)
             if not handle.capabilities.optimization:
@@ -39,9 +41,11 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
             frame["anchor"] = suite.get("anchors", np.zeros(len(frame), dtype=int))
             frame["perturbation_scale"] = suite["scales"]
             bundles[sid] = {"handle": handle, "suite": suite, "df": frame}
-            handle.release()
         except (ValueError, OSError, RuntimeError) as exc:
             errors[str(sid)] = str(exc)
+        finally:
+            if handle is not None:
+                handle.release()
     if not bundles:
         return {}, pd.DataFrame(), "unavailable", {"scene_errors": errors}
 
@@ -58,7 +62,16 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
                 tune_learning_rates=False, gradient_checks=False,
             ), visualization=replace(cfg.visualization, enabled=False))
             for lr in sorted(set(grid)):
-                result = run_optimization_benchmark(bundles, [], tune_cfg, dataset_name, cache, {variant: lr})
+                print(f"[{dataset_name}] tuning {variant} lr={lr}", flush=True)
+                started = perf_counter()
+                try:
+                    result = run_optimization_benchmark(bundles, [], tune_cfg, dataset_name, cache, {variant: lr})
+                except (RuntimeError, ValueError, OSError) as exc:
+                    errors[f"{name}:{variant}:{lr}"] = f"{type(exc).__name__}: {exc}"
+                    for bundle in bundles.values():
+                        bundle["handle"].release()
+                    continue
+                elapsed = perf_counter() - started
                 final = result.get("final", pd.DataFrame())
                 if final.empty:
                     errors[f"{name}:{variant}:{lr}"] = result.get("reason", "No usable tuning trials")
@@ -69,7 +82,7 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
                     "median_log_error": float(np.log10(final.normalized_pose_error.clip(lower=1e-8)).median()),
                     "stable_speed": float(final.speed.mean()),
                     "n_samples": len(final), "n_scenes": int(final.scene.nunique()),
-                    "steps": settings.tuning_steps, "status": result["status"],
+                    "steps": settings.tuning_steps, "status": result["status"], "elapsed_s": elapsed,
                 })
     table = pd.DataFrame(trials)
     chosen = {}

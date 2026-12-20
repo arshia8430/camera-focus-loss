@@ -341,8 +341,9 @@ def _pack(tiles, prio, size, pad=4):
     return atlas, rects
 
 
-def _assemble(data, textured=True):
+def _assemble(data, textured=True, assembly_device=None):
     """Return one unnormalised mesh and one instance ID per packed face."""
+    device = dev if assembly_device is None else torch.device(assembly_device)
     scene = data["scene"]
     assets, tiles, prio, color_tid = {}, [], [], {}
 
@@ -355,7 +356,7 @@ def _assemble(data, textured=True):
             V = (gm["V"] @ Ro.T).astype(np.float32)
             uv = gm["uv"]
             if not textured:
-                parts.append(dict(V=torch.from_numpy(V).to(dev), F=torch.from_numpy(gm["F"]).to(dev), uv=None, tid=-1))
+                parts.append(dict(V=torch.from_numpy(V).to(device), F=torch.from_numpy(gm["F"]).to(device), uv=None, tid=-1))
                 continue
             if gm["img"] is not None and uv is not None:
                 tid = len(tiles)
@@ -369,7 +370,7 @@ def _assemble(data, textured=True):
                     prio.append(1.0)
                 tid = color_tid[c]
                 uv = np.full((len(V), 2), .5, np.float32)
-            parts.append(dict(V=torch.from_numpy(V).to(dev), F=torch.from_numpy(gm["F"]).to(dev), uv=uv, tid=tid))
+            parts.append(dict(V=torch.from_numpy(V).to(device), F=torch.from_numpy(gm["F"]).to(device), uv=uv, tid=tid))
         assets[key] = parts
 
     inst = []  # (asset key, R (3,3), t (3,), scale (3,))
@@ -400,19 +401,19 @@ def _assemble(data, textured=True):
             u, v = p["uv"][:, 0], p["uv"][:, 1]
             U = (x + u * w) / TEX_SIZE
             Vv = 1.0 - (y + (1.0 - v) * h) / TEX_SIZE
-            p["uvp"] = torch.from_numpy(np.stack([U, Vv], 1).astype(np.float32)).to(dev)
+            p["uvp"] = torch.from_numpy(np.stack([U, Vv], 1).astype(np.float32)).to(device)
 
     Vs, Fs, UVs, labels, off = [], [], [], [], 0
     for instance_id, (key, R, t, s) in enumerate(inst):
-        Rt = torch.from_numpy(R.astype(np.float32)).to(dev)
-        tt = torch.from_numpy(t.astype(np.float32)).to(dev)
-        st = torch.from_numpy(s.astype(np.float32)).to(dev)
+        Rt = torch.from_numpy(R.astype(np.float32)).to(device)
+        tt = torch.from_numpy(t.astype(np.float32)).to(device)
+        st = torch.from_numpy(s.astype(np.float32)).to(device)
         flip = float(np.prod(s)) < 0  # mirrored instance -> flip winding so normals stay outward
         for p in assets[key]:
             Vs.append((p["V"] * st) @ Rt.T + tt)
             F = p["F"] + off
             Fs.append(F[:, [0, 2, 1]] if flip else F)
-            labels.append(torch.full((len(F),), instance_id, dtype=torch.int32, device=dev))
+            labels.append(torch.full((len(F),), instance_id, dtype=torch.int32, device=device))
             if textured:
                 UVs.append(p["uvp"])
             off += len(p["V"])
@@ -420,15 +421,17 @@ def _assemble(data, textured=True):
     if not textured:
         print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces (geometry only)")
         del assets, Vs, Fs
-        torch.cuda.empty_cache()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         return Meshes([V], [F]), torch.cat(labels)
     UV = torch.cat(UVs)
     print(f"[hssd] assembled {len(inst)} instances ({skipped} skipped), {len(V):,} verts, {len(F):,} faces, "
           f"{len(tiles)} textures -> {TEX_SIZE}x{TEX_SIZE} atlas")
-    maps = torch.from_numpy(atlas).to(dev).float().div_(255.)[None]
+    maps = torch.from_numpy(atlas).to(device).float().div_(255.)[None]
     mesh = Meshes([V], [F], textures=TexturesUV(maps=maps, faces_uvs=[F], verts_uvs=[UV]))
     del assets, Vs, Fs, UVs  # per-part tensors are no longer needed
-    torch.cuda.empty_cache()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return mesh, torch.cat(labels)
 
 
@@ -465,12 +468,16 @@ def _interior_setup(Pn, Nn, k, rng):
 
 
 @functools.lru_cache(maxsize=2)  # assembling a whole house is slow; build_scene_data / callers reuse it
-def make_scene(seed, textured=True):
+def make_scene(seed, textured=True, assemble_on_cpu=False):
     """HSSD scene number `seed % NUM_SCENES`. Returns mesh, centre, bounding radius and 2048 surface points.
     textured=False: geometry-only mesh (no texture decoding); unit, cands and pts are identical to the textured scene."""
     ids = _scene_ids()
     sid = ids[seed % len(ids)]
-    mesh, face_instances = _assemble(_fetch_scene(sid), textured)
+    mesh, face_instances = _assemble(_fetch_scene(sid), textured,
+                                     assembly_device="cpu" if assemble_on_cpu else dev)
+    if assemble_on_cpu:
+        mesh = mesh.to(dev)
+        face_instances = face_instances.to(dev)
 
     torch.manual_seed(seed)
     P, Nn = sample_points_from_meshes(mesh, 300000, return_normals=True)
@@ -515,8 +522,25 @@ def to_p3d(cam):
     return cams
 
 
+def configure_framework_rasterizer(mesh):
+    """Use capacity for every face, including near-plane clipping, in each bin."""
+    from dataclasses import replace
+    from eval_framework.datasets.mesh_views import overflow_safe_bin_capacity
+
+    count = int(mesh.num_faces_per_mesh().max())
+    capacity = overflow_safe_bin_capacity(count)
+    renderer.rasterizer.raster_settings = replace(
+        renderer.rasterizer.raster_settings, bin_size=64, max_faces_per_bin=capacity,
+    )
+    return {"bin_size": 64, "max_faces_per_bin": capacity, "n_faces": count}
+
+
 def _safe_bs(mesh, bs, textured=True, budget=3e9, overhead=4):
     """Cap the batch size so `mesh.extend(bs)` fits in `budget` bytes (a whole-house mesh is ~100-300 MB per copy)."""
+    # Explicit overflow-safe bins can be large. One camera at a time bounds
+    # scratch allocations and is appropriate for million-face HSSD rooms.
+    if renderer.rasterizer.raster_settings.max_faces_per_bin is not None:
+        return 1
     per = mesh.verts_packed().numel() * 4 + mesh.faces_packed().numel() * 8
     if textured and mesh.textures is not None:
         per += mesh.textures.maps_padded()[0].numel() * 4
@@ -530,7 +554,7 @@ def render_batch(mesh, cam, bs=CFG["render_bs"]):
     out = []
     for i in range(0, n_cams(cam), bs):
         c = idx_cams(cam, slice(i, i + bs))
-        out.append(renderer(mesh.extend(n_cams(c)), cameras=to_p3d(c)))
+        out.append(renderer(mesh if n_cams(c) == 1 else mesh.extend(n_cams(c)), cameras=to_p3d(c)))
     o = torch.cat(out)
     return o[..., :3].permute(0, 3, 1, 2).clamp(0, 1), (o[..., 3] > .5).float()
 
@@ -626,13 +650,18 @@ def _depth_ok(mesh, cam, unit, bs=CFG["render_bs"]):
     res = []
     for i in range(0, n_cams(cam), bs):
         c = idx_cams(cam, slice(i, i + bs))
-        z = renderer.rasterizer(geom.extend(n_cams(c)), cameras=to_p3d(c)).zbuf[..., 0]  # (B,H,W), -1 = no hit
-        hit = z > 0
-        zi = torch.where(hit, z, torch.full_like(z, 1e9))
-        near = (zi < MIN_NEAR * unit).float().mean((1, 2))
-        med = zi.flatten(1).median(1).values
-        res.append((hit.float().mean((1, 2)) >= .9) & (near <= .03) & (med >= MIN_MED * unit))
+        z = renderer.rasterizer(geom if n_cams(c) == 1 else geom.extend(n_cams(c)), cameras=to_p3d(c)).zbuf[..., 0]  # (B,H,W), -1 = no hit
+        res.append(depth_validity(z, unit))
     return torch.cat(res)
+
+
+def depth_validity(z, unit):
+    """Apply the same interior validity criteria to an existing depth buffer."""
+    hit = z > 0
+    zi = torch.where(hit, z, torch.full_like(z, 1e9))
+    near = (zi < MIN_NEAR * unit).float().mean((1, 2))
+    med = zi.flatten(1).median(1).values
+    return (hit.float().mean((1, 2)) >= .9) & (near <= .03) & (med >= MIN_MED * unit)
 
 
 def _pre_ok(cam, sc):

@@ -20,6 +20,8 @@ dataset_options:
     tuning_scenes: [0, 1, 2]
     n_anchors_per_scene: 3
     n_pairs_per_scene: 24
+    optimization_samples_per_scene: 3
+    optimization_batch_size: 1
   intergs:
     scenes: [] # Discover folders, or list the specific held-out scene IDs.
     tuning_scenes: [] # Supply disjoint native scene IDs when tuning InteriorGS.

@@ -158,78 +158,77 @@ def run_paired_protocol(
                 break
         try:
             suite = build_pair_suite(sc, rng, pair_limit, ds_opts.perturbation_scales, ds_opts.n_anchors_per_scene)
-        except (ValueError, OSError, RuntimeError) as exc:
-            scene_bundles[sc.scene_id] = {"error": str(exc)}
-            sc.release()
-            continue
+            if "target_rgb" in suite and suite["target_rgb"] is not None:
+                views = {
+                    "target_rgb": suite["target_rgb"],
+                    "candidate_rgb": suite["candidate_rgb"],
+                    "target_masks": suite.get("target_masks"),
+                    "candidate_masks": suite.get("candidate_masks"),
+                    "target_depth": suite.get("target_depth"),
+                    "candidate_depth": suite.get("candidate_depth"),
+                }
+            else:
+                views = _render_and_cache_views(
+                    sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
+                    need_rgb=need_rgb, need_masks=need_masks,
+                    need_depth=sc.capabilities.depth and (cfg.evaluation.correlations or cfg.evaluation.separability.enabled),
+                )
 
-        if "target_rgb" in suite and suite["target_rgb"] is not None:
-            views = {
-                "target_rgb": suite["target_rgb"],
-                "candidate_rgb": suite["candidate_rgb"],
-                "target_masks": suite.get("target_masks"),
-                "candidate_masks": suite.get("candidate_masks"),
-                "target_depth": suite.get("target_depth"),
-                "candidate_depth": suite.get("candidate_depth"),
-            }
-        else:
-            views = _render_and_cache_views(
-                sc, suite["target_cam"], suite["candidate_cam"], cache, cfg.image_size,
-                need_rgb=need_rgb, need_masks=need_masks,
-                need_depth=sc.capabilities.depth and (cfg.evaluation.correlations or cfg.evaluation.separability.enabled),
+            pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
+            ctx = MetricContext(
+                dataset_name=dataset_name,
+                scene_id=sc.scene_id,
+                target_cam=suite["target_cam"],
+                candidate_cam=suite["candidate_cam"],
+                target_rgb=views["target_rgb"],
+                candidate_rgb=views["candidate_rgb"],
+                target_masks=views["target_masks"],
+                candidate_masks=views["candidate_masks"],
+                pts=sc.points_3d(512),
+                cache=cache,
+                tag="pairs",
+                extra={"unit": sc.unit},
             )
+            metric_vals, statuses = evaluate_metric_suite(metrics, ctx)
 
-        pose_err = compute_pose_errors_np(suite["candidate_cam"], suite["target_cam"], unit=sc.unit)
-        ctx = MetricContext(
-            dataset_name=dataset_name,
-            scene_id=sc.scene_id,
-            target_cam=suite["target_cam"],
-            candidate_cam=suite["candidate_cam"],
-            target_rgb=views["target_rgb"],
-            candidate_rgb=views["candidate_rgb"],
-            target_masks=views["target_masks"],
-            candidate_masks=views["candidate_masks"],
-            pts=sc.points_3d(512),
-            cache=cache,
-            tag="pairs",
-            extra={"unit": sc.unit},
-        )
-        metric_vals, statuses = evaluate_metric_suite(metrics, ctx)
-        for name, status in statuses.items():
-            scene_statuses.setdefault(name, []).append(status)
+            references = _view_references(sc, suite, views)
+            sep_labels, sep_rules = _reference_labels(suite, pose_err, references, cfg.evaluation.separability)
 
-        references = _view_references(sc, suite, views)
-        sep_labels, sep_rules = _reference_labels(suite, pose_err, references, cfg.evaluation.separability)
-
-        n = len(pose_err["rot_deg"])
-        df_scene = pd.DataFrame(
-            {
-                "dataset": dataset_name,
-                "scene": [sc.scene_id] * n,
-                "sample_idx": np.arange(n),
-                "sample_uid": [f"{dataset_name}_s{sc.scene_id}_{i:03d}" for i in range(n)],
-                "perturbation_scale": suite["scales"],
-                "anchor": suite.get("anchors", np.zeros(n, dtype=int)),
-                "rot_deg": pose_err["rot_deg"],
-                "trans_m": pose_err["trans_m"],
-                "logf": pose_err["logf"],
-                "separability_label": sep_labels,
-                "separability_rule": sep_rules,
+            n = len(pose_err["rot_deg"])
+            df_scene = pd.DataFrame(
+                {
+                    "dataset": dataset_name,
+                    "scene": [sc.scene_id] * n,
+                    "sample_idx": np.arange(n),
+                    "sample_uid": [f"{dataset_name}_s{sc.scene_id}_{i:03d}" for i in range(n)],
+                    "perturbation_scale": suite["scales"],
+                    "anchor": suite.get("anchors", np.zeros(n, dtype=int)),
+                    "rot_deg": pose_err["rot_deg"],
+                    "trans_m": pose_err["trans_m"],
+                    "logf": pose_err["logf"],
+                    "separability_label": sep_labels,
+                    "separability_rule": sep_rules,
+                }
+            )
+            for m_name, vals in metric_vals.items():
+                df_scene[m_name] = vals
+            for name, vals in references.items():
+                df_scene[name] = vals
+            for name, status in statuses.items():
+                scene_statuses.setdefault(name, []).append(status)
+            rows.append(df_scene)
+            scene_bundles[sc.scene_id] = {
+                "handle": sc,
+                "suite": suite,
+                "views": views,
+                "df": df_scene,
+                "requested_pairs": pair_limit,
             }
-        )
-        for m_name, vals in metric_vals.items():
-            df_scene[m_name] = vals
-        for name, vals in references.items():
-            df_scene[name] = vals
-        rows.append(df_scene)
-        scene_bundles[sc.scene_id] = {
-            "handle": sc,
-            "suite": suite,
-            "views": views,
-            "df": df_scene,
-            "requested_pairs": pair_limit,
-        }
-        sc.release()
+        except (ValueError, OSError, RuntimeError) as exc:
+            scene_bundles[sc.scene_id] = {"error": f"{type(exc).__name__}: {exc}"}
+            print(f"[{dataset_name}] scene {sc.scene_id} failed: {exc}", flush=True)
+        finally:
+            sc.release()
 
     df_all = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     overall_statuses = {}

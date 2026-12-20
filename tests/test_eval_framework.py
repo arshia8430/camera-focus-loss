@@ -144,7 +144,8 @@ class _MockAdapter(BaseDatasetAdapter):
 
 def test_config_files_load_and_roundtrip(tmp_path: Path):
     for rel in ("configs/default.yaml", "configs/kaggle_quick.yaml", "configs/multi_dataset.yaml", "configs/kaggle_all_metrics.yaml",
-                "configs/kaggle_comprehensive.yaml", "configs/interiorgs_exported.yaml"):
+                "configs/kaggle_comprehensive.yaml", "configs/kaggle_hssd_followup.yaml",
+                "configs/kaggle_dinov3_synth.yaml", "configs/interiorgs_exported.yaml"):
         cfg = load_config(rel)
         assert cfg.datasets
         assert cfg.metrics.geometric
@@ -226,10 +227,10 @@ def test_clipstral_image_features_and_cache(tmp_path, monkeypatch):
     result = metric.evaluate(context)
     assert result.status == "ok"
     assert result.values.tolist() == pytest.approx([1, 0, 1, 1, 1])
-    assert calls == [4, 1, 4, 1]
+    assert calls == [1, 1]
     assert metric.evaluate(context).values.tolist() == pytest.approx(result.values)
-    assert calls == [4, 1, 4, 1]
-    assert cache.stats["hits"] == 2
+    assert calls == [1, 1]
+    assert cache.stats["hits"] >= 3
 
 
 def test_image_metrics_identities_and_monotonicity():
@@ -360,6 +361,26 @@ def test_native_interiorgs_camera_transform_and_resolution(tmp_path, monkeypatch
     assert scene.cam_valid(camera).tolist() == [True]
 
 
+def test_pair_render_failure_preserves_other_scenes(tmp_path):
+    from experiments.protocols import run_paired_protocol
+
+    class BrokenScene(_MockSceneHandle):
+        def render_rgb(self, cam):
+            raise RuntimeError("simulated render failure")
+
+        def release(self):
+            self.released = True
+
+    failed = BrokenScene(1)
+    working = _MockSceneHandle(2)
+    cfg = EvalConfig(image_size=64, dataset_options={"mock_synth": DatasetOptions(n_pairs_per_scene=6)})
+    rows, _, bundles = run_paired_protocol([failed, working], [], cfg, "mock_synth", CacheManager(tmp_path))
+    assert failed.released
+    assert "simulated render failure" in bundles[1]["error"]
+    assert set(rows.scene) == {2}
+    assert len(rows) == 6
+
+
 def test_graceful_unavailable_metrics_and_end_to_end_pipeline(tmp_path: Path):
     # Test pipeline end-to-end with mock live dataset + unconfigured intergs dataset.
     cfg = EvalConfig(
@@ -477,6 +498,8 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     cfg.optimization.metrics = [*objectives, "IoU"]
     cfg.optimization.allow_differentiable_image = True
     cfg.optimization.max_samples = 6
+    cfg.optimization.samples_per_scene = 3
+    cfg.optimization.batch_size = 2
     cfg.optimization.gradient_checks = True
     cfg.optimization.steps = 49
     cfg.optimization.snap_every = 20
@@ -496,6 +519,8 @@ def test_enabled_optimization_pipeline_uses_real_torch_optimizer(tmp_path, monke
     assert trace[trace["optimizer"] == "Hard"]["step"].unique().tolist() == [0, 20, 40, 49]
     assert final.groupby("optimizer")["sample_uid"].apply(frozenset).nunique() == 1
     assert np.isfinite(final.objective_loss).all()
+    assert final.batch_size.max() <= 2
+    assert final.groupby(["scene", "optimizer"]).size().eq(3).all()
     for label in ("Hard", "Soft", "SoftGrid", "P-MSE", "MSE", "MSE-Pyramid"):
         start = trace[(trace.optimizer == label) & (trace.step == 0)].objective_loss.mean()
         end = final[final.optimizer == label].objective_loss.mean()
@@ -725,3 +750,89 @@ def test_strict_cli_rejects_missing_stage_scores(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         run_benchmark.main()
     assert exc.value.code == 1
+    assert json.loads((tmp_path / "manifest.json").read_text())["validation_complete"] is False
+
+
+def test_guard_backtracking_only_rescores_unaccepted_cameras():
+    torch = pytest.importorskip("torch")
+    from optim import optimize
+
+    camera = _MockSceneHandle(1, 224).sample_gt(np.random.default_rng(1))
+    camera = {key: torch.as_tensor(np.repeat(value, 2, axis=0)) for key, value in camera.items()}
+    target = {key: value.clone() for key, value in camera.items()}
+    target["t"][:, 0] = 1.0
+    data = {"cams": camera, "gt": target, "thr_t": torch.full((2,), 0.1), "ctx": {}}
+    calls = []
+    traces = []
+
+    def objective(cam, target, ctx):
+        return (cam["t"][:, 0] - torch.tensor([1.0, -1.0])).square()
+
+    def guard(cam):
+        return (cam["t"][:, 0] - 1.0).square()
+
+    def subset(cam, indices):
+        calls.append(indices.tolist())
+        return guard(cam)
+
+    optimize(objective, data, lr=0.1, steps=1, acceptance_fn=guard,
+             acceptance_subset_fn=subset, acceptance_trace=traces, backtracks=3)
+    assert calls == [[0, 1], [1], [1]]
+    assert traces[-1][0] < traces[0][0]
+    assert traces[-1][1] == traces[0][1]
+
+
+def test_hssd_scene_is_cached_on_host_and_raster_capacity_is_safe(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from eval_framework.datasets.hssd import HSSDSceneHandle
+    from eval_framework.datasets.base import DatasetCapabilities
+    from eval_framework.datasets.mesh_views import overflow_safe_bin_capacity
+
+    calls = []
+
+    class Mesh:
+        def to(self, device):
+            return self
+
+    def make_scene(seed, assemble_on_cpu=False):
+        assert assemble_on_cpu
+        calls.append(seed)
+        return {"mesh": Mesh(), "pts": torch.zeros(4, 3), "unit": 2.0,
+                "face_instances": torch.zeros(5, dtype=torch.int32), "hssd_id": "test-room"}
+
+    make_scene.cache_clear = lambda: None
+    configure = lambda mesh: {"bin_size": 64, "max_faces_per_bin": overflow_safe_bin_capacity(3_735_188)}
+    monkeypatch.setitem(sys.modules, "scene", SimpleNamespace(make_scene=make_scene, set_hssd_root=lambda root: None,
+                                                             configure_framework_rasterizer=configure))
+    handle = HSSDSceneHandle(12, DatasetCapabilities())
+    assert handle.sc["unit"] == 2.0
+    assert handle.render_metadata()["rasterizer"]["max_faces_per_bin"] == 7_470_376
+    handle.release()
+    assert handle._gpu_scene is None
+    assert handle.sc["hssd_id"] == "test-room"
+    assert calls == [12]
+    handle.release()
+
+
+def test_gpu_backbone_residency_is_exclusive(monkeypatch):
+    from types import SimpleNamespace
+    from eval_framework.metrics import perceptual
+
+    class Model:
+        def __init__(self):
+            self.device = "cpu"
+
+        def to(self, device):
+            self.device = device if isinstance(device, str) else device.type
+            return self
+
+    monkeypatch.setattr(perceptual, "_ACTIVE_GPU_MODEL", None)
+    first, second = Model(), Model()
+    cuda = SimpleNamespace(type="cuda")
+    perceptual._activate_model(first, cuda)
+    assert first.device == "cuda"
+    perceptual._activate_model(second, cuda)
+    assert first.device == "cpu" and second.device == "cuda"
+    perceptual.release_perceptual_gpu()
+    assert second.device == "cpu"

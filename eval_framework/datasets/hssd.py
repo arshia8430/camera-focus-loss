@@ -17,23 +17,71 @@ class HSSDSceneHandle(SceneHandle):
         super().__init__(dataset_name="hssd", scene_id=scene_id, capabilities=capabilities)
         self.image_size = image_size
         self.root = root
+        self._cpu_scene = None
+        self._gpu_scene = None
+        self.raster_settings = None
 
     @property
     def sc(self):
-        from scene import make_scene, set_hssd_root
+        import sys
+        import torch
+        from scene import make_scene, set_hssd_root, configure_framework_rasterizer
+        from config import dev
+        from eval_framework.metrics.perceptual import release_perceptual_gpu
 
         if self.root is not None:
             set_hssd_root(self.root)
 
-        sc = make_scene(int(self.scene_id))
+        if self._gpu_scene is None:
+            release_perceptual_gpu()
+            # Drop GPU scenes left in the legacy renderer caches before loading
+            # a house. Host copies avoid reassembling houses for each tuning trial.
+            synth = sys.modules.get("synth_scene")
+            if synth is not None:
+                synth.make_scene.cache_clear()
+            make_scene.cache_clear()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if self._cpu_scene is None:
+                try:
+                    built = make_scene(int(self.scene_id), assemble_on_cpu=True)
+                    self._cpu_scene = {
+                        key: value.to("cpu") if key == "mesh" else
+                        value.detach().cpu().clone() if torch.is_tensor(value) else value
+                        for key, value in built.items()
+                    }
+                    self._gpu_scene = built
+                finally:
+                    make_scene.cache_clear()
+            else:
+                self._gpu_scene = {
+                    key: value.to(dev) if key == "mesh" or torch.is_tensor(value) else value
+                    for key, value in self._cpu_scene.items()
+                }
+            self.raster_settings = configure_framework_rasterizer(self._gpu_scene["mesh"])
+        sc = self._gpu_scene
         self.unit = float(sc["unit"])
         return sc
+
+    def release(self):
+        import torch
+        from eval_framework.metrics.perceptual import release_perceptual_gpu
+
+        self._gpu_scene = None
+        release_perceptual_gpu()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def cache_identity(self):
         import scene
 
         sid = self.sc["hssd_id"]
-        return super().cache_identity(), sid, scene.CAM_MODE, str(scene.HSSD_ROOT), mesh_source_identity(scene.__file__)
+        return (super().cache_identity(), sid, scene.CAM_MODE, str(scene.HSSD_ROOT),
+                mesh_source_identity(scene.__file__), self.raster_settings)
+
+    def render_metadata(self):
+        return {"hssd_id": self._cpu_scene["hssd_id"] if self._cpu_scene is not None else None,
+                "rasterizer": self.raster_settings, "mesh_assembly_device": "cpu"}
 
     def points_3d(self, max_points: int = 512):
         return self.sc["pts"][:max_points]
@@ -77,6 +125,30 @@ class HSSDSceneHandle(SceneHandle):
 
         return render_soft_rgb(self.sc["mesh"], cam, self.image_size, to_p3d, renderer)
 
+    def render_rgb_with_validity(self, cam):
+        """Reuse the hard rasterization for both the guard RGB and depth validity."""
+        import torch
+        from scene import CAM_MODE, MIN_VIS, depth_validity, renderer, to_p3d, visible_frac
+        from utils import idx_cams, n_cams
+
+        sc = self.sc
+        mesh = sc["mesh"]
+        images = np.zeros((n_cams(cam), self.image_size, self.image_size, 3), dtype=np.uint8)
+        valid = np.zeros(n_cams(cam), dtype=bool)
+        with torch.no_grad():
+            for i in range(n_cams(cam)):
+                batch = idx_cams(cam, slice(i, i + 1))
+                camera = to_p3d(batch)
+                fragments = renderer.rasterizer(mesh, cameras=camera)
+                ok = (visible_frac(batch, sc["pts"]) >= MIN_VIS if CAM_MODE == "orbit"
+                      else depth_validity(fragments.zbuf[..., 0], self.unit))
+                valid[i] = bool(ok[0])
+                if valid[i]:
+                    rgb = renderer.shader(fragments, mesh, cameras=camera)[..., :3].permute(0, 3, 1, 2)
+                    rgb = resize_view_tensor(rgb.clamp(0, 1), self.image_size, "bilinear")
+                    images[i] = rgb[0].permute(1, 2, 0).mul(255).round().clamp(0, 255).byte().cpu().numpy()
+        return images, valid
+
     def _render_geometry(self, cam, field):
         import torch
         from pytorch3d.structures import Meshes
@@ -92,7 +164,7 @@ class HSSDSceneHandle(SceneHandle):
         with torch.no_grad():
             for i in range(0, n_cams(cam), bs):
                 batch = idx_cams(cam, slice(i, i + bs))
-                fragments = renderer.rasterizer(geom.extend(n_cams(batch)), cameras=to_p3d(batch))
+                fragments = renderer.rasterizer(geom if n_cams(batch) == 1 else geom.extend(n_cams(batch)), cameras=to_p3d(batch))
                 if field == "depth":
                     views.append(fragments.zbuf[..., 0] / self.unit)
                 else:

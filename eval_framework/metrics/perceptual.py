@@ -10,6 +10,31 @@ from eval_framework.metrics.base import BaseMetric, MetricContext, MetricResult,
 from eval_framework.registry import register_metric
 
 _MODEL_CACHE: Dict[str, Any] = {}
+_ACTIVE_GPU_MODEL = None
+
+
+def release_perceptual_gpu() -> None:
+    """Keep cached weights on host memory before a heavyweight scene is loaded."""
+    global _ACTIVE_GPU_MODEL
+    if _ACTIVE_GPU_MODEL is not None:
+        _ACTIVE_GPU_MODEL.to("cpu")
+        _ACTIVE_GPU_MODEL = None
+
+
+def _activate_model(model, device):
+    """Transfer at most one perceptual backbone to the GPU at a time."""
+    global _ACTIVE_GPU_MODEL
+    if device.type != "cuda":
+        return model.to(device)
+    if _ACTIVE_GPU_MODEL is not model:
+        release_perceptual_gpu()
+        try:
+            model.to(device)
+        except RuntimeError:
+            model.to("cpu")
+            raise
+        _ACTIVE_GPU_MODEL = model
+    return model
 
 
 def _require_torch():
@@ -36,12 +61,13 @@ def _transformer_embedder(checkpoint, output):
     key = f"transformer::{checkpoint}::{device}"
     if key not in _MODEL_CACHE:
         processor = AutoImageProcessor.from_pretrained(checkpoint)
-        model = AutoModel.from_pretrained(checkpoint).to(device).eval()
+        model = AutoModel.from_pretrained(checkpoint).eval()
         _MODEL_CACHE[key] = processor, model
     processor, model = _MODEL_CACHE[key]
 
     @torch.inference_mode()
     def encode(rgb):
+        _activate_model(model, device)
         batches = []
         for i in range(0, len(rgb), 16):
             inputs = processor(images=list(rgb[i:i + 16]), return_tensors="pt").to(device)
@@ -77,11 +103,30 @@ def _cached_embeddings(
         cached = cache.load_npz(ns, key)
         if cached is not None and "emb" in cached:
             return cached["emb"]
-    emb = compute_fn(rgb_u8).astype(np.float32)
-    if emb.ndim != 2 or len(emb) != len(rgb_u8) or not np.isfinite(emb).all():
-        raise ValueError("Encoder must return one finite feature vector per input image")
-    if not np.allclose(np.linalg.norm(emb, axis=1), 1.0, atol=1e-4):
-        raise ValueError("Encoder returned non-unit feature vectors")
+    # Individual-image entries permit reuse across different pair batches and
+    # repeated optimizer checkpoints. Retain the batch key for existing caches.
+    image_keys = [fingerprint_array_dict({"rgb": item}) for item in rgb_u8]
+    unique_indices = {key: i for i, key in enumerate(image_keys)}
+    by_key = {}
+    missing = []
+    for image_key, i in unique_indices.items():
+        single_key = fingerprint_payload({"rgb": image_key, "checkpoint": checkpoint, "embedding_version": 3})
+        cached = cache.load_npz(ns + "/images", single_key) if cache is not None else None
+        if cached is not None and "emb" in cached:
+            by_key[image_key] = cached["emb"]
+        else:
+            missing.append((image_key, i, single_key))
+    if missing:
+        computed = compute_fn(rgb_u8[[item[1] for item in missing]]).astype(np.float32)
+        if computed.ndim != 2 or len(computed) != len(missing) or not np.isfinite(computed).all():
+            raise ValueError("Encoder must return one finite feature vector per input image")
+        if not np.allclose(np.linalg.norm(computed, axis=1), 1.0, atol=1e-4):
+            raise ValueError("Encoder returned non-unit feature vectors")
+        for (image_key, _, single_key), vector in zip(missing, computed):
+            by_key[image_key] = vector
+            if cache is not None:
+                cache.save_npz(ns + "/images", single_key, {"emb": vector})
+    emb = np.stack([by_key[image_key] for image_key in image_keys])
     if cache is not None:
         cache.save_npz(ns, key, {"emb": emb})
     return emb
@@ -152,10 +197,11 @@ class LPIPSMetric(BaseMetric):
 
         key = f"lpips::{self.net}::{device}"
         if key not in _MODEL_CACHE:
-            _MODEL_CACHE[key] = lpips.LPIPS(net=self.net).to(device).eval().requires_grad_(False)
+            _MODEL_CACHE[key] = lpips.LPIPS(net=self.net).eval().requires_grad_(False)
         model = _MODEL_CACHE[key]
 
         def distance(candidate, target):
+            _activate_model(model, device)
             if min(candidate.shape[-2:]) < 32:
                 size = tuple(max(x, 32) for x in candidate.shape[-2:])
                 candidate = F.interpolate(candidate, size=size, mode="bilinear", align_corners=False)
@@ -284,35 +330,25 @@ class ClipstralMetric(_CosineEmbeddingMetric):
         # as the documented CPU path, avoiding unsupported BF16 kernels.
         native_bf16 = device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
         dtype = torch.bfloat16 if native_bf16 and torch.cuda.is_bf16_supported() else torch.float32
-        # On older GPUs the full FP32 model occupies nearly 5 GB. Move its
-        # weights off the accelerator between calls so mesh optimization can run.
-        offload = device.type == "cuda" and dtype == torch.float32
         self.cache_checkpoint = f"{self.checkpoint}@{self.revision}:{self.image_size}:keep_ratio:{dtype}"
         key = f"clipstral::{self.cache_checkpoint}::{device}"
         if key not in _MODEL_CACHE:
             options = {"revision": self.revision, "trust_remote_code": True}
             processor = AutoImageProcessor.from_pretrained(self.checkpoint, size=self.image_size, **options)
             model = AutoModel.from_pretrained(self.checkpoint, dtype=dtype, **options).eval()
-            if not offload:
-                model.to(device)
             _MODEL_CACHE[key] = processor, model
         processor, model = _MODEL_CACHE[key]
 
         @torch.inference_mode()
         def encode(rgb):
             batches = []
-            try:
-                if offload:
-                    model.to(device)
-                for start in range(0, len(rgb), 4):
-                    images = [Image.fromarray(img) for img in rgb[start:start + 4]]
-                    pixels = processor(images)["pixel_values"]
-                    pixels = [image.to(device=device, dtype=dtype) for image in pixels]
-                    features = model.get_image_features(pixels)
-                    batches.append(features.float().cpu().numpy())
-            finally:
-                if offload:
-                    model.to("cpu")
+            _activate_model(model, device)
+            for start in range(0, len(rgb), 4):
+                images = [Image.fromarray(img) for img in rgb[start:start + 4]]
+                pixels = processor(images)["pixel_values"]
+                pixels = [image.to(device=device, dtype=dtype) for image in pixels]
+                features = model.get_image_features(pixels)
+                batches.append(features.float().cpu().numpy())
             return np.concatenate(batches, axis=0)
 
         return encode, "ok"
@@ -337,10 +373,12 @@ class PerceptionEncoderMetric(_CosineEmbeddingMetric):
 
         key = f"pe::{self.checkpoint}::{device}"
         if key not in _MODEL_CACHE:
-            _MODEL_CACHE[key] = perception_metric.PerceptionEncoder(device, checkpoint=self.checkpoint)
+            _MODEL_CACHE[key] = perception_metric.PerceptionEncoder("cpu", checkpoint=self.checkpoint)
         pe = _MODEL_CACHE[key]
 
         def run(rgb_u8: np.ndarray) -> np.ndarray:
+            _activate_model(pe.model, device)
+            pe.device = device
             t = _rgb_uint8_to_tensor(rgb_u8, torch, device)
             return pe.embed(t).detach().cpu().numpy()
 

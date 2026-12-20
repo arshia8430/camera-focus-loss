@@ -21,11 +21,14 @@ from experiments.protocols import _render_and_cache_views, _view_references, eva
 def _select_optimization_samples(
     scene_bundles: Dict[Any, Dict[str, Any]],
     max_samples: Optional[int],
+    samples_per_scene: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Select balanced representative samples across scenes for fair optimization comparison."""
     per_scene_lists = []
     eligible_scenes = sum(b["handle"].capabilities.optimization for b in scene_bundles.values())
     per_scene_budget = max_samples // eligible_scenes if max_samples is not None and eligible_scenes else None
+    if samples_per_scene is not None:
+        per_scene_budget = min(per_scene_budget, samples_per_scene) if per_scene_budget is not None else samples_per_scene
     for scene_id, bundle in scene_bundles.items():
         sc = bundle["handle"]
         if not sc.capabilities.optimization:
@@ -66,7 +69,7 @@ def _select_optimization_samples(
             strata[indices] = label
         if len(ordered) == 2:
             strata[ordered[-1]] = "far"
-        per_scene_lists.append((scene_id, sc, suite, df_s, ordered[order], strata, difficulty))
+        per_scene_lists.append((scene_id, sc, suite, df_s, ordered[order][:samples_per_scene], strata, difficulty))
 
     selected = []
     pos = 0
@@ -112,7 +115,7 @@ def run_optimization_benchmark(
     if not opt_cfg.enabled:
         return {"status": "disabled", "reason": "optimization.enabled is false"}
 
-    samples = _select_optimization_samples(scene_bundles, opt_cfg.max_samples)
+    samples = _select_optimization_samples(scene_bundles, opt_cfg.max_samples, opt_cfg.samples_per_scene)
     if not samples:
         return {
             "status": "unavailable",
@@ -192,9 +195,16 @@ def run_optimization_benchmark(
     for s in samples:
         by_scene.setdefault(s["scene_id"], []).append(s)
 
+    work_batches = []
+    for scene_id, scene_samples in by_scene.items():
+        size = opt_cfg.batch_size or len(scene_samples)
+        for start in range(0, len(scene_samples), size):
+            work_batches.append((scene_id, start // size, scene_samples[start:start + size], start + size >= len(scene_samples)))
+
     completed = {label: 0 for label, *_ in active_losses}
+    completed_scenes = {label: set() for label, *_ in active_losses}
     skipped = {label: set() for label, *_ in active_losses}
-    for scene_id, sc_samples in by_scene.items():
+    for scene_id, batch_id, sc_samples, last_batch in work_batches:
         sc = sc_samples[0]["handle"]
         pts = sc.points_3d(512)
         if pts is not None and len(pts):
@@ -214,10 +224,13 @@ def run_optimization_benchmark(
             reference = sc_samples[0]["initial_cam"]["t"]
             return {k: v.to(reference.device) for k, v in c.items()} if torch.is_tensor(reference) else cam_to_numpy(c)
 
-        def view_valid(c):
+        def camera_finite(c):
             finite = torch.isfinite(c["t"]).all(1) & torch.isfinite(c["R"]).all((1, 2))
             finite &= torch.isfinite(c["K"]).all((1, 2)) & (c["K"][:, 0, 0] > 0) & (c["K"][:, 1, 1] > 0)
-            valid = finite.cpu().numpy()
+            return finite.cpu().numpy()
+
+        def view_valid(c):
+            valid = camera_finite(c)
             keep = np.flatnonzero(valid)
             if len(keep):
                 indices = torch.as_tensor(keep, device=dev)
@@ -281,6 +294,7 @@ def run_optimization_benchmark(
                 {
                     "dataset": dataset_name,
                     "scene": [scene_id] * n_b,
+                    "batch_id": batch_id,
                     "sample_uid": [s["sample_uid"] for s in sc_samples],
                     "difficulty": [s["difficulty"] for s in sc_samples],
                     "selection_error": [s["selection_error"] for s in sc_samples],
@@ -335,7 +349,7 @@ def run_optimization_benchmark(
 
         target_rgb = None
         hard_target_rgb = None
-        if (opt_cfg.gradient_checks and sc.capabilities.differentiable_rgb
+        if (batch_id == 0 and opt_cfg.gradient_checks and sc.capabilities.differentiable_rgb
                 and any(rgb_loss for _, _, _, rgb_loss in active_losses)):
             from eval_framework.optimization.diagnostics import check_rgb_camera_gradients
 
@@ -374,14 +388,19 @@ def run_optimization_benchmark(
                             raw = sc.render_rgb(renderer_camera(t_cam))
                         hard_target_rgb = rgb_tensor(raw)
 
-                    def guard(camera):
-                        valid = view_valid(camera)
+                    def guard(camera, target_indices=None):
+                        valid = camera_finite(camera)
                         scores = torch.full((len(valid),), float("inf"), device=dev)
                         if valid.any():
                             idx = torch.as_tensor(np.flatnonzero(valid), device=dev)
                             render_cam = renderer_camera({k: v[idx] for k, v in camera.items()})
-                            candidate = rgb_tensor(sc.render_rgb(render_cam))
-                            scores[idx] = objective(candidate, hard_target_rgb[idx])
+                            rgb, render_valid = sc.render_rgb_with_validity(render_cam)
+                            if render_valid.any():
+                                keep = torch.as_tensor(np.flatnonzero(render_valid), device=dev)
+                                locations = idx[keep]
+                                targets = locations if target_indices is None else target_indices[locations]
+                                candidate = rgb_tensor(rgb[render_valid])
+                                scores[locations] = objective(candidate, hard_target_rgb[targets])
                         return scores
             else:
                 guard = None
@@ -398,19 +417,22 @@ def run_optimization_benchmark(
             try:
                 rec = optimize(loss_fn, data, lr=lr, steps=opt_cfg.steps, snaps=snaps, snap_steps=set(snap_steps),
                                translation_scale=sc.unit, objective_trace=objective_trace, acceptance_fn=guard,
-                               acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks)
+                               acceptance_trace=acceptance_trace, backtracks=opt_cfg.image_backtracks,
+                               acceptance_subset_fn=guard)
             except (RuntimeError, ValueError) as exc:
                 skipped[opt_label].add(f"Scene {scene_id}: {type(exc).__name__}: {exc}")
                 continue
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             elapsed = perf_counter() - started
+            print(f"[{dataset_name}] scene {scene_id} batch {batch_id} {opt_label}: {elapsed:.1f} s", flush=True)
             conv = metrics_from_record(rec)
             objectives = torch.stack(objective_trace).cpu().numpy()
             acceptance = (torch.stack(acceptance_trace).cpu().numpy() if acceptance_trace
                           else np.full_like(objectives, np.nan))
             if np.isfinite(objectives).all() and (guard is None or np.isfinite(acceptance).all()):
                 completed[opt_label] += 1
+                completed_scenes[opt_label].add(scene_id)
             else:
                 skipped[opt_label].add(f"Scene {scene_id}: nonfinite objective or acceptance scores")
             objective_rows.append(pd.DataFrame({
@@ -472,6 +494,7 @@ def run_optimization_benchmark(
             df_fin["speed90"] = conv["speed90"].detach().cpu().numpy()
             df_fin["first_hit_speed"] = conv["speed_hit"].detach().cpu().numpy()
             df_fin["pose_success"] = conv["succ_final"].detach().cpu().numpy()
+            df_fin["valid_pose_success"] = (df_fin["pose_success"] == 1) & df_fin["view_valid"]
             df_fin["initial_pose_success"] = df_init["pose_success"].to_numpy()
             df_fin["newly_recovered"] = (df_fin["pose_success"] == 1) & (df_fin["initial_pose_success"] == 0)
             df_fin["lost_initial_success"] = (df_fin["pose_success"] == 0) & (df_fin["initial_pose_success"] == 1)
@@ -492,15 +515,17 @@ def run_optimization_benchmark(
                     ),
                     "row": df_fin.iloc[idx_s].to_dict(),
                 }
-        sc.release()
+        if last_batch:
+            sc.release()
 
     df_traj = pd.concat(traj_rows, ignore_index=True) if traj_rows else pd.DataFrame()
     df_final = pd.concat(final_rows, ignore_index=True) if final_rows else pd.DataFrame()
     for label, loss_key, _, _ in active_losses:
-        status = "ok" if completed[label] == len(by_scene) else ("partial" if completed[label] else "unavailable")
+        status = "ok" if completed[label] == len(work_batches) else ("partial" if completed[label] else "unavailable")
         opt_statuses.append({"optimizer": label, "loss_key": loss_key, "status": status,
                              "reason": " | ".join(sorted(skipped[label])) or "ok",
-                             "n_scenes": completed[label]})
+                             "n_scenes": len(completed_scenes[label]), "n_batches": completed[label],
+                             "expected_batches": len(work_batches)})
     status = "unavailable" if df_final.empty else ("ok" if all(s["status"] == "ok" for s in opt_statuses) else "partial")
     return {
         "status": status,

@@ -58,7 +58,7 @@ def load_split(scenes):
 # ======================================================================================
 def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=None,
              translation_scale=T_SCALE, objective_trace=None, acceptance_fn=None,
-             acceptance_trace=None, backtracks=3):
+             acceptance_trace=None, backtracks=3, acceptance_subset_fn=None):
     """Optimise every camera of D independently (Adam + cosine LR) to match its GT camera under loss `fn`.
 
     Parameters per camera: translation offset dt (scaled by T_SCALE), rotation increment w (axis-angle) and log-focal lf.
@@ -127,7 +127,13 @@ def optimize(fn, D, lr, steps=T_STEPS, snaps=None, snap_every=50, snap_steps=Non
                     for p, old, delta in zip(parameters, before, deltas):
                         mask = accepted.reshape(-1, *([1] * (p.ndim - 1)))
                         p.copy_(torch.where(mask, p, old + delta * (0.5**retry)))
-                    score = acceptance_fn(camera())
+                    proposal = camera()
+                    if acceptance_subset_fn is not None:
+                        pending = torch.nonzero(~accepted, as_tuple=True)[0]
+                        score = torch.full_like(accepted_value, float("inf"))
+                        score[pending] = acceptance_subset_fn({key: value[pending] for key, value in proposal.items()}, pending)
+                    else:
+                        score = acceptance_fn(proposal)
                     take = ~accepted & torch.isfinite(score) & (score < accepted_value)
                     accepted_value = torch.where(take, score, accepted_value)
                     accepted |= take

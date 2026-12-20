@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import random
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -78,7 +79,7 @@ def _coverage_status(rows):
 
 def _optimization_summary(frame, metric_specs, group_columns):
     columns = [c for c in ["pose_success", "initial_pose_success", "rot_deg", "trans_m", "logf", "speed", "ttc",
-                           "learning_rate", "normalized_pose_error", "view_valid"] if c in frame]
+                           "learning_rate", "normalized_pose_error", "view_valid", "valid_pose_success"] if c in frame]
     columns += [name for name, spec in metric_specs.items() if spec.category != "geometric" and name in frame]
     columns += [name for name in ("depth_alignment", "surface_overlap", "instance_miou", "depth_correspondence_error")
                 if name in frame]
@@ -87,10 +88,13 @@ def _optimization_summary(frame, metric_specs, group_columns):
     summary["loss_key"] = grouped["loss_key"].first()
     summary["n_samples"] = grouped.size()
     summary["n_scenes"] = grouped["scene"].nunique()
+    summary["n_valid_views"] = grouped["view_valid"].sum()
     summary["n_initial_failures"] = grouped["initial_pose_success"].apply(lambda x: int((x == 0).sum()))
     summary["n_newly_recovered"] = grouped["newly_recovered"].sum()
     summary["recovery_rate_from_failure"] = summary["n_newly_recovered"] / summary["n_initial_failures"].replace(0, np.nan)
     summary["n_lost_initial_success"] = grouped["lost_initial_success"].sum()
+    if group_columns == ["optimizer"] and "batch_id" in frame:
+        summary["optimizer_time_s"] = frame.drop_duplicates(["optimizer", "scene", "batch_id"]).groupby("optimizer")["batch_time_s"].sum()
     return summary.reset_index()
 
 
@@ -141,6 +145,7 @@ def run_pipeline(
         opt_overrides = {key: value for key, value in {
             "metrics": options.optimization_metrics, "enabled": options.optimization_enabled,
             "max_samples": options.optimization_max_samples,
+            "samples_per_scene": options.optimization_samples_per_scene, "batch_size": options.optimization_batch_size,
             "tune_learning_rates": options.tune_learning_rates,
         }.items() if value is not None}
         sensitivity = cfg.evaluation.sensitivity
@@ -160,6 +165,8 @@ def run_pipeline(
 
         ds_dir = out_root / ds_name
         ds_dir.mkdir(parents=True, exist_ok=True)
+        timings = {}
+        dataset_started = perf_counter()
         scene_handles = []
         scene_errors = {}
         tuning_ids = {str(sid) for sid in cfg.dataset_options[ds_name].tuning_scenes}
@@ -178,6 +185,8 @@ def run_pipeline(
             continue
 
         # 1. Paired evaluation across all scenes
+        print(f"[{ds_name}] evaluating {len(scene_handles)} scenes", flush=True)
+        started = perf_counter()
         try:
             df_pairs, statuses, scene_bundles = run_paired_protocol(scene_handles, metrics, cfg, ds_name, cache)
         except (RuntimeError, OSError, ValueError) as exc:
@@ -187,6 +196,7 @@ def run_pipeline(
             dataset_statuses.append({"dataset": ds_name, "status": "unavailable", "reason": reason, **caps})
             manifest_datasets[ds_name] = {"status": "unavailable", "reason": reason, "capabilities": caps}
             continue
+        timings["paired"] = perf_counter() - started
         scene_errors.update({str(sid): b["error"] for sid, b in scene_bundles.items() if "error" in b})
         scene_bundles = {sid: b for sid, b in scene_bundles.items() if "error" not in b}
         if df_pairs.empty:
@@ -239,12 +249,17 @@ def run_pipeline(
             corr_df, rank_df = pd.DataFrame(), pd.DataFrame()
 
         stage_errors = {}
+        print(f"[{ds_name}] sensitivity analysis", flush=True)
+        started = perf_counter()
         try:
             df_sens = run_sensitivity_protocol(
                 [b["handle"] for b in scene_bundles.values()], metrics, cfg, ds_name, cache)
         except (RuntimeError, OSError, ValueError) as exc:
             stage_errors["sensitivity"] = f"{type(exc).__name__}: {exc}"
             df_sens = pd.DataFrame()
+            for bundle in scene_bundles.values():
+                bundle["handle"].release()
+        timings["sensitivity"] = perf_counter() - started
         if not df_sens.empty:
             df_sens.to_csv(ds_dir / "sensitivity_raw.csv", index=False)
             sensitivity_specs = dict(metric_specs)
@@ -274,11 +289,16 @@ def run_pipeline(
 
         sep_coverage = {}
         if cfg.evaluation.separability.enabled:
+            print(f"[{ds_name}] separability analysis", flush=True)
+            started = perf_counter()
             try:
                 sep_pairs, sep_coverage = run_separability_protocol(scene_bundles, metrics, cfg, ds_name, cache)
             except (RuntimeError, OSError, ValueError) as exc:
                 stage_errors["separability"] = f"{type(exc).__name__}: {exc}"
                 sep_pairs = pd.DataFrame()
+                for bundle in scene_bundles.values():
+                    bundle["handle"].release()
+            timings["separability"] = perf_counter() - started
             coverage_rows.extend(_metric_coverage("separability", sep_pairs, metric_specs))
             sep_pairs.to_csv(ds_dir / "separability_pairs.csv", index=False)
             pd.DataFrame.from_dict(sep_coverage, orient="index").rename_axis("scene").to_csv(
@@ -300,20 +320,27 @@ def run_pipeline(
             sep_df, roc_curves = pd.DataFrame(), {}
 
         # 3. Optimization experiment
+        started = perf_counter()
         try:
             tuned_lrs, tuning_df, tuning_status, tuning_detail = tune_learning_rates(
                 adapter, cfg, ds_name, evaluation_ids, cache)
         except (RuntimeError, OSError) as exc:
             stage_errors["tuning"] = f"{type(exc).__name__}: {exc}"
             tuned_lrs, tuning_df, tuning_status, tuning_detail = {}, pd.DataFrame(), "unavailable", {"reason": str(exc)}
+        timings["tuning"] = perf_counter() - started
         if cfg.optimization.tune_learning_rates and cfg.optimization.enabled:
             tuning_df.to_csv(ds_dir / "optimization_tuning.csv", index=False)
+        print(f"[{ds_name}] optimization benchmark", flush=True)
+        started = perf_counter()
         try:
             opt_res = run_optimization_benchmark(scene_bundles, metrics, cfg, ds_name, cache, tuned_lrs,
                                                  tuning_detail.get("selected_loss_keys"))
         except (RuntimeError, OSError, ValueError) as exc:
             stage_errors["optimization"] = f"{type(exc).__name__}: {exc}"
             opt_res = {"status": "unavailable", "reason": stage_errors["optimization"]}
+            for bundle in scene_bundles.values():
+                bundle["handle"].release()
+        timings["optimization"] = perf_counter() - started
         gradient_checks = opt_res.get("gradient_checks", pd.DataFrame())
         if not gradient_checks.empty:
             gradient_checks.to_csv(ds_dir / "optimization_gradient_checks.csv", index=False)
@@ -340,6 +367,7 @@ def run_pipeline(
                           for stage, group in coverage_df.groupby("stage")} if not coverage_df.empty else {}
 
         # 4. Visual results & plots
+        started = perf_counter()
         visual_cards: List[Dict[str, str]] = []
         plots: Dict[str, str] = {}
         if cfg.visualization.enabled:
@@ -401,6 +429,10 @@ def run_pipeline(
         shortfalls = {str(sid): {"requested": b["requested_pairs"], "accepted": len(b["df"])}
                       for sid, b in scene_bundles.items() if len(b["df"]) < b["requested_pairs"]}
         status = "partial" if scene_errors or shortfalls else "ok"
+        timings["reporting"] = perf_counter() - started
+        timings["total"] = perf_counter() - dataset_started
+        pd.DataFrame([{"stage": stage, "elapsed_s": value} for stage, value in timings.items()]).to_csv(
+            ds_dir / "stage_timings.csv", index=False)
         reason = "Some scenes could not provide the requested pairs" if status == "partial" else reason
         dataset_statuses.append(
             {"dataset": ds_name, "status": status, "reason": reason, "n_pairs": len(df_pairs), "n_scenes": len(scene_bundles)}
@@ -414,6 +446,8 @@ def run_pipeline(
             "scene_errors": scene_errors,
             "pair_shortfalls": shortfalls,
             "scene_capabilities": {str(sid): asdict(b["handle"].capabilities) for sid, b in scene_bundles.items()},
+            "scene_render_metadata": {str(sid): b["handle"].render_metadata() for sid, b in scene_bundles.items()},
+            "stage_timings_s": timings,
             "metric_statuses": statuses,
             "metric_stage_coverage": stage_coverage,
             "stage_errors": stage_errors,

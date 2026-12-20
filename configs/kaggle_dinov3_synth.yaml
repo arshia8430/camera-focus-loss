@@ -1,0 +1,39 @@
+# Complete the missing DINOv3 pair, ranking, sensitivity, and separability scores
+# on the same synthetic scene seeds and sampling protocol as the broad run.
+seed: 0
+image_size: 224
+output_dir: results/eval_dinov3_synth
+cache_enabled: true
+datasets: [synth]
+dataset_options:
+  synth:
+    scenes: [10, 11, 12, 13]
+    tuning_scenes: [0, 1]
+    n_anchors_per_scene: 2
+    n_pairs_per_scene: 24
+    perturbation_scales: [0.02, 0.06, 0.15, 0.30, 0.60, 1.0]
+metrics:
+  geometric: [SE3-geo]
+  image: []
+  perceptual: [DINOv2, DINOv3]
+  region: [IoU]
+evaluation:
+  top_k: 5
+  sensitivity:
+    n_anchors_per_scene: 1
+    trans_steps_m: [0.03, 0.10, 0.30, 0.70]
+    rot_steps_deg: [2, 8, 20, 45]
+    focal_ratios: [0.65, 0.85, 0.95, 1.05, 1.18, 1.54]
+  separability:
+    reference: depth_alignment
+    pairs_per_class_per_scene: 6
+    proposal_rounds: 5
+    min_proposal_anchors: 2
+    stratified: true
+    positive_depth_alignment_min: 0.65
+    negative_depth_alignment_max: 0.30
+optimization:
+  enabled: false
+visualization:
+  num_samples: 2
+  include_trajectory_gif: false

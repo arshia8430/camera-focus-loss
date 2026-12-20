@@ -1,0 +1,81 @@
+# Rerun HSSD after the renderer corrections, with a shorter all-objective T4 budget.
+seed: 0
+image_size: 224
+output_dir: results/eval_kaggle_hssd_followup
+cache_enabled: true
+datasets: [hssd]
+dataset_options:
+  synth:
+    scenes: [10, 11, 12, 13]
+    tuning_scenes: [0, 1]
+    n_anchors_per_scene: 2
+    n_pairs_per_scene: 24
+    perturbation_scales: [0.02, 0.06, 0.15, 0.30, 0.60, 1.0]
+  hssd:
+    scenes: [10, 11, 12]
+    tuning_scenes: [0, 1]
+    n_anchors_per_scene: 2
+    n_pairs_per_scene: 24
+    perturbation_scales: [0.02, 0.06, 0.15, 0.30, 0.60, 1.0]
+    optimization_max_samples: 9
+    optimization_samples_per_scene: 3
+    optimization_batch_size: 1
+  intergs:
+    root: null
+    mode: live
+    scenes: []
+    max_scenes: 3
+    n_anchors_per_scene: 2
+    n_pairs_per_scene: 24
+    perturbation_scales: [0.02, 0.06, 0.15, 0.30, 0.60, 1.0]
+    # Native Gaussian scenes have RGB and depth, but lack shared instance masks
+    # and the pinned gsplat renderer lacks intrinsic gradients.
+    exclude_metrics: [IoU, Dice, Micro-IoU, Boundary F-score]
+    optimization_metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error]
+    optimization_max_samples: 9
+    tune_learning_rates: false # Enable with disjoint native tuning scenes.
+
+# Omitted metrics selection uses all 24 registered evaluators.
+evaluation:
+  max_samples: null
+  correlations: true
+  top_k: 5
+  sensitivity:
+    n_anchors_per_scene: 1
+    trans_steps_m: [0.03, 0.10, 0.30, 0.70]
+    rot_steps_deg: [2, 8, 20, 45]
+    focal_ratios: [0.65, 0.85, 0.95, 1.05, 1.18, 1.54]
+  separability:
+    reference: depth_alignment
+    pairs_per_class_per_scene: 6
+    proposal_rounds: 5
+    min_proposal_anchors: 2
+    stratified: true
+    positive_depth_alignment_min: 0.65
+    negative_depth_alignment_max: 0.30
+
+optimization:
+  enabled: true
+  metrics: [Hard, Soft, SoftGrid, P-MSE, SE3-geo, Dir-only, Ray-Plucker, DenseRay, Reprojection Error, MSE, MSE-Pyramid, PSNR, SSIM, MS-SSIM, LPIPS]
+  allow_differentiable_image: true
+  max_samples: 12
+  samples_per_scene: 3
+  steps: 100
+  lr: 0.05
+  image_lr: 0.005
+  guard_image_objective: true
+  gradient_checks: true
+  snap_every: 25
+  tune_learning_rates: true
+  tuning_steps: 40
+  tuning_max_samples: 4
+  tuning_rates: [0.02, 0.05]
+  image_tuning_rates: [0.002, 0.008]
+  tuning_loss_variants:
+    Hard: ["Hard(zf=0.5)", "Hard(zf=1)", "Hard(zf=2)"]
+    Soft: ["Soft(zf=1,s=1)", "Soft(zf=1,s=4)", "Soft(zf=1,s=8)"]
+    SoftGrid: ["SoftGrid(zf=1,s=4,r=12)", "SoftGrid(zf=1,s=4,r=48)"]
+visualization:
+  num_samples: 3
+  include_trajectory_gif: false
+  dpi: 130

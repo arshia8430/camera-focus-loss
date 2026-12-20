@@ -68,6 +68,17 @@ class SceneHandle:
         """Return uint8 RGB images of shape (B, H, W, 3)."""
         raise NotImplementedError
 
+    def render_rgb_with_validity(self, cam: Dict[str, Any]):
+        """Return RGB and validity for a proposed batch, reusing a render when supported."""
+        valid = np.asarray(self.cam_valid(cam), dtype=bool)
+        if not valid.any():
+            return None, valid
+        indices = np.flatnonzero(valid).tolist()
+        images = self.render_rgb({key: value[indices] for key, value in cam.items()})
+        rgb = np.zeros((len(valid), *images.shape[1:]), dtype=images.dtype)
+        rgb[valid] = images
+        return rgb, valid
+
     def render_optimization_rgb(self, cam: Dict[str, Any]):
         """Return differentiable RGB in [0, 1], shaped (B, 3, H, W)."""
         raise NotImplementedError
@@ -75,6 +86,9 @@ class SceneHandle:
     def cache_identity(self) -> Any:
         """Override when renderer or scene data can vary for the same scene ID."""
         return type(self).__module__, type(self).__qualname__, self.unit
+
+    def render_metadata(self) -> Dict[str, Any]:
+        return {}
 
     def release(self) -> None:
         """Release optional heavyweight scene data between protocol stages."""

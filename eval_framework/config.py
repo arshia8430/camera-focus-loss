@@ -21,6 +21,8 @@ class DatasetOptions:
     exclude_metrics: List[str] = field(default_factory=list)
     optimization_metrics: Optional[List[str]] = None
     optimization_max_samples: Optional[int] = None
+    optimization_samples_per_scene: Optional[int] = None
+    optimization_batch_size: Optional[int] = None
     optimization_enabled: Optional[bool] = None
     sensitivity_enabled: Optional[bool] = None
     tune_learning_rates: Optional[bool] = None
@@ -126,6 +128,8 @@ class OptimizationConfig:
     enabled: bool = True
     metrics: List[str] = field(default_factory=lambda: ["Hard", "Soft", "SoftGrid", "P-MSE", "SE3-geo"])
     max_samples: Optional[int] = 10
+    samples_per_scene: Optional[int] = None
+    batch_size: Optional[int] = None
     steps: int = 300
     lr: float = 0.05
     snap_every: int = 50
@@ -194,6 +198,8 @@ class EvalConfig:
             "evaluation.max_samples": ev.max_samples,
             "optimization.max_samples": opt.max_samples,
             "optimization.steps": opt.steps,
+            "optimization.samples_per_scene": opt.samples_per_scene,
+            "optimization.batch_size": opt.batch_size,
             "optimization.snap_every": opt.snap_every,
             "evaluation.top_k": ev.top_k,
             "visualization.dpi": vis.dpi,
@@ -205,7 +211,8 @@ class EvalConfig:
             "optimization.tuning_steps": opt.tuning_steps,
         }
         for field_name, value in limits.items():
-            if value is None and field_name.endswith("max_samples"):
+            if value is None and field_name in {"evaluation.max_samples", "optimization.max_samples",
+                                                "optimization.samples_per_scene", "optimization.batch_size"}:
                 continue
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
                 raise ValueError(f"{field_name} must be a positive integer")
@@ -247,7 +254,8 @@ class EvalConfig:
         if sep.reference not in {"auto", "instance_miou", "depth_alignment", "pose", "reference_labels"}:
             raise ValueError(f"Unknown separability reference {sep.reference!r}")
         for name, options in self.dataset_options.items():
-            for value in (options.max_scenes, options.optimization_max_samples):
+            for value in (options.max_scenes, options.optimization_max_samples,
+                          options.optimization_samples_per_scene, options.optimization_batch_size):
                 if value is not None and (not isinstance(value, int) or value < 1):
                     raise ValueError(f"{name} dataset limits must be positive integers")
             if not isinstance(options.n_pairs_per_scene, int) or options.n_pairs_per_scene < 1:

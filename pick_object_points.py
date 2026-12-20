@@ -88,9 +88,23 @@ class Scene:
         for i in range(0, len(views), 4):                            # render in small chunks, keep results on the CPU
             c = {k: v[i:i + 4] for k, v in cams.items()}
             im, d = ex.render(G, c, self.unit, res=self.res, depth=True)
-            rgb.append((to_np(im).transpose(0, 2, 3, 1) * 255).clip(0, 255).astype(np.uint8))
+            im = to_np(im)
+            if not np.isfinite(im).all():
+                print(f"  WARNING: {(~np.isfinite(im)).sum()} non-finite colour values in views {i}..{i + 3} (set to grey)", flush=True)
+                im = np.nan_to_num(im, nan=0.5, posinf=1.0, neginf=0.0)
+            rgb.append((im.transpose(0, 2, 3, 1) * 255).clip(0, 255).astype(np.uint8))
             dep.append(to_np(d).astype(np.float32))
         self.rgb, self.depth = np.concatenate(rgb), np.concatenate(dep)
+        for k in range(len(views)):                                  # per-view diagnostics (black views are easy to spot here)
+            print(f"  view {k} (pair {views[k]}): cam at {np.round(self.t[k] / self.unit, 2).tolist()} (PLY units), "
+                  f"fov_y={math.degrees(2 * math.atan(0.5 * ex.IMG / self.K[k, 0, 0])):.1f} deg, "
+                  f"mean rgb={self.rgb[k].mean():.0f}/255, surface hit={100 * (self.depth[k] > 0).mean():.0f}%", flush=True)
+        if args.debug:
+            n = len(views)
+            sheet = np.concatenate([np.concatenate(list(self.rgb[r:r + 4]) + [np.zeros_like(self.rgb[0])] * (4 - len(self.rgb[r:r + 4])), 1)
+                                    for r in range(0, n, 4)], 0)
+            Image.fromarray(sheet).resize((sheet.shape[1] // 3, sheet.shape[0] // 3)).save(f"debug_{self.name}.png")
+            print(f"  saved debug_{self.name}.png (contact sheet of all GT views)", flush=True)
         del G
         try:
             import torch
@@ -161,7 +175,7 @@ def build_app(args, items, ex):
         old = json.load(open(out))
         results["scenes"] = old.get("scenes", {})
     todo = [it for it in items if args.redo or it["name"] not in results["scenes"]]
-    app = SimpleNamespace(scene=None, i=-1, total=len(todo))          # single-user tool: plain module-level state
+    app = SimpleNamespace(scene=None, i=-1, total=len(todo), errors=[])          # single-user tool: plain module-level state
 
     def save_json():
         json.dump(results, open(out, "w"), indent=1)
@@ -169,11 +183,13 @@ def build_app(args, items, ex):
     def status(extra=""):
         s = app.scene
         if s is None:
-            return f"**Done.** {len(results['scenes'])} scene(s) saved to `{out}`.\n\n{extra}"
+            errs = "".join(f"\n\n:warning: {e}" for e in app.errors)
+            return f"**No more scenes.** {len(results['scenes'])} scene(s) saved to `{out}`.{errs}\n\n{extra}"
         n = len(s.picks)
         head = f"**Scene {app.i + 1}/{app.total}: `{s.name}`** - points {n}/{args.n_points}"
         todo_txt = "  \nClick on the object (any GT view)." if n < args.n_points else "  \nAll points set - press *Save & next scene*."
-        return head + todo_txt + (f"  \n{extra}" if extra else "")
+        errs = "".join(f"  \n:warning: {e}" for e in app.errors)
+        return head + todo_txt + errs + (f"  \n{extra}" if extra else "")
 
     def table():
         s = app.scene
@@ -190,10 +206,19 @@ def build_app(args, items, ex):
         return gr.update(minimum=0, maximum=max(len(s.views) - 1, 1), value=0, step=1) if s else gr.update()
 
     def load_next():
+        """Load the next scene; a scene that fails to load is reported (console + status) and skipped, never silently."""
         app.scene = None
-        app.i += 1
-        if app.i < app.total:
-            app.scene = Scene(todo[app.i], args, ex)
+        while True:
+            app.i += 1
+            if app.i >= app.total:
+                return
+            try:
+                app.scene = Scene(todo[app.i], args, ex)
+                return
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                app.errors.append(f"Scene `{todo[app.i]['name']}` could not be loaded: {type(e).__name__}: {e}")
 
     def show(v, extra=""):
         s = app.scene
@@ -268,6 +293,7 @@ def main():
     ap.add_argument("--n-points", type=int, default=4, dest="n_points")
     ap.add_argument("--res", type=int, default=672, help="render / display resolution in pixels (square)")
     ap.add_argument("--max-views", type=int, default=12, dest="max_views", help="max GT views per scene shown in the slider")
+    ap.add_argument("--debug", action="store_true", help="save debug_<scene>.png, a contact sheet of all rendered GT views")
     ap.add_argument("--redo", action="store_true", help="also redo scenes that are already in --out")
     ap.add_argument("--share", action="store_true", help="Gradio public link (e.g. Colab / remote machine)")
     ap.add_argument("--port", type=int, default=None)

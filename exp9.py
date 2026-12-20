@@ -56,7 +56,7 @@ from pytorch3d.transforms import axis_angle_to_matrix
 from scipy.spatial.transform import Rotation
 
 from config import CFG, IMG, LOGF_T, ROT_T, T_SCALE, TRANS_FRAC, cache_dir, dev, exp_dir, seed_all, set_results_dir
-from losses import LOSS_GROUP, LOSSES, P_CORN, P_THIRD, with_ref_pixels
+from losses import LOSS_GROUP, LOSS_PARAMS, LOSSES, P_CORN, P_THIRD, focus_points, with_ref_pixels
 from optim import best_lr_table, chosen_losses
 from utils import cat_cams, embed, idx_cams, n_cams, pose_errors
 
@@ -86,6 +86,7 @@ MODES = ["corner", "third", "gt"]
 MODE_SHORT = {"corner": "corners", "third": "1/3", "gt": "GT-pts"}
 MODE_TXT = {"corner": "ref pts: 4 image corners", "third": "ref pts: 1/3 grid (IMG/3, 2IMG/3)", "gt": "ref pts: GT json points"}
 OURS = ("ours-hard", "ours-soft", "ours-softgrid")
+LR_GRID9 = [0.005, 0.01, 0.015, 0.02, 0.03, 0.05, 0.07, 0.1, 0.15, 0.2]      # 10 learning rates, deliberately not too large
 MARGIN = 12                                                   # px around every image so corner markers are drawn completely
 MARK_COLORS = [(230, 25, 75), (60, 180, 75), (0, 130, 200), (255, 225, 25)]   # reference point 1..4 (red, green, blue, yellow)
 
@@ -346,31 +347,70 @@ def ref_pixels(gt, pts, name=""):
     return torch.stack([u, v, torch.ones_like(u)], 1)
 
 
-def build_runs(names, lrs, labels, modes, pix_gt):
-    """One entry per GIF column: every Hard / Soft / SoftGrid loss in each reference-point mode, baselines once."""
+def build_runs(names, lrs, modes, gt, pix_gt, pts_gt):
+    """One entry per GIF column: every Hard / Soft / SoftGrid loss in each reference-point mode, baselines once.
+
+    run["world"] = (B,4,3) world-space reference points of the GT view (scene units):
+        corner / third : the GT focus points (depth zf along the GT rays of the reference pixels)
+        gt             : the 3D object points stored for the GT view
+    The GIF shows these points projected into the GT camera and into the current sample camera."""
     runs = []
-    for n, lab in zip(names, labels):
+    for n in names:
         if LOSS_GROUP[n] not in OURS:
-            runs.append(dict(key=n, base=n, mode="-", label=lab, fn=LOSSES[n][0], lr=lrs[n], px=None))
+            runs.append(dict(key=n, base=n, mode="-", fn=LOSSES[n][0], lr=lrs[n], world=None))
             continue
         for m in modes:
-            if m == "corner":
-                fn, px = LOSSES[n][0], P_CORN
-            elif m == "third":
-                fn, px = with_ref_pixels(n, P_THIRD), P_THIRD
+            if m == "gt":
+                fn, world = with_ref_pixels(n, pix_gt), pts_gt
             else:
-                fn, px = with_ref_pixels(n, pix_gt), pix_gt
-            runs.append(dict(key=f"{n} [{MODE_SHORT[m]}]", base=n, mode=m, label=lab, fn=fn, lr=lrs[n], px=px))
+                P = P_CORN if m == "corner" else P_THIRD
+                fn = LOSSES[n][0] if m == "corner" else with_ref_pixels(n, P)
+                world = focus_points(gt, P, LOSS_PARAMS[n]["zf"])[0].transpose(1, 2).contiguous()      # (B,4,3)
+            runs.append(dict(key=f"{n} [{MODE_SHORT[m]}]", base=n, mode=m, fn=fn, lr=lrs[n], world=world))
     return runs
 
 
-def runs_px(run, b):
-    """Reference pixels of run `run` for pair b as (4,2) array, or None."""
-    px = run["px"]
-    if px is None:
-        return None
-    px = px[b] if px.dim() == 3 and px.shape[0] > 1 else (px[0] if px.dim() == 3 else px)
-    return px[:2].T.detach().cpu().numpy()
+def project_world(cams, X):
+    """Project world points X (n,4,3) with camera batch `cams` (n) -> (n,4,2) pixels, NaN where the point is behind the camera."""
+    K, R, t = cams["K"], cams["R"], cams["t"]
+    Xc = (X - t[:, None, :]) @ R
+    z = Xc[..., 2]
+    u = K[:, 0, 0, None] * Xc[..., 0] / z + K[:, 0, 2, None]
+    v = K[:, 1, 1, None] * Xc[..., 1] / z + K[:, 1, 2, None]
+    uv = torch.stack([u, v], -1)
+    return torch.where((z > 1e-4)[..., None], uv, torch.full_like(uv, float("nan")))
+
+
+# ======================================================================================
+# Learning-rate tuning: per run (loss x reference-point mode), 10 candidate rates
+# ======================================================================================
+def tune_lrs(runs, cam0, gt, thr, P, steps, grid, scene):
+    """Criterion: reach the minimum as early as possible AND stay there.
+
+    A pair counts as converged at a snapshot when rotation / translation / log-focal error are all below the thresholds
+    (ROT_T, TRANS_FRAC * median GT depth, LOGF_T). ttc = first snapshot after which it stays converged until the last step
+    (never = steps). speed = 1 - ttc / steps, averaged over the pairs. The best lr maximises the mean speed; ties are broken
+    by the smaller median final error. Returns (best lr per run key, DataFrame with every (run, lr) score)."""
+    B, rows, best = n_cams(cam0), [], {}
+    for r in runs:
+        for lr in grid:
+            S = optimize9(r["fn"], cam0, gt, lr, P, steps, SNAP_EVERY)
+            nF = S["t"].shape[0]
+            cams = {k: S[k].reshape(nF * B, *S[k].shape[2:]) for k in ("K", "R", "t")}
+            e = pose_errors(cams, {k: v.repeat(nF, *([1] * (v.dim() - 1))) for k, v in gt.items()})
+            comp = torch.stack([e["rot_deg"] / ROT_T, e["trans"] / thr.repeat(nF), e["logf"] / LOGF_T]).max(0).values
+            comp = torch.nan_to_num(comp.reshape(nF, B), nan=1e6, posinf=1e6)
+            okk = (comp < 1).float()
+            tail = torch.flip(torch.cumprod(torch.flip(okk, [0]), 0), [0])           # 1 where converged from k to the end
+            first = torch.where(tail[-1] > 0, tail.argmax(0).float() * SNAP_EVERY, torch.full((B,), float(steps), device=dev))
+            speed = 1 - first / steps
+            rows.append(dict(scene=scene, run=r["key"], lr=lr, speed=float(speed.mean()), success=float((comp[-1] < 1).float().mean()),
+                             ttc_median=float(first.median()), err_final=float(comp[-1].median())))
+        d = pd.DataFrame([x for x in rows if x["run"] == r["key"]]).sort_values(["speed", "err_final", "lr"], ascending=[False, True, True])
+        best[r["key"]] = float(d.iloc[0]["lr"])
+        print(f"[{scene}] lr tuning {r['key']:<42} best lr {best[r['key']]:<6} speed {d.iloc[0]['speed']:.3f} "
+              f"success {d.iloc[0]['success']:.2f}  (grid: " + " ".join(f"{x['lr']:g}:{x['speed']:.2f}" for x in rows[-len(grid):]) + ")")
+    return best, pd.DataFrame(rows)
 
 
 # ======================================================================================
@@ -406,24 +446,30 @@ def wrap_diff(a, b, is_angle):
 
 
 def draw_refs(d, ox, oy, px, fsmall):
-    """Four numbered reference points (and the quadrilateral through them) on the panel whose image starts at (ox, oy)."""
-    pts = [(ox + float(u), oy + float(v)) for u, v in px]
-    for i in range(4):
-        d.line([pts[i], pts[(i + 1) % 4]], fill=(0, 0, 0), width=3)
-    for i in range(4):
-        d.line([pts[i], pts[(i + 1) % 4]], fill=(255, 255, 255), width=1)
-    for i, (x, y) in enumerate(pts):
-        d.ellipse([x - 7, y - 7, x + 7, y + 7], fill=MARK_COLORS[i], outline=(0, 0, 0), width=2)
-        d.text((x, y), str(i + 1), fill=(0, 0, 0), font=fsmall, anchor="mm")
+    """Numbered reference points (+ quadrilateral) on the panel whose image starts at (ox, oy); returns how many are inside."""
+    lo, hi = -MARGIN + 7, IMG + MARGIN - 7
+    pts = [None if not np.isfinite(u) or not np.isfinite(v) or not (lo <= u <= hi and lo <= v <= hi) else (ox + float(u), oy + float(v))
+           for u, v in px]
+    for width, fill in ((3, (0, 0, 0)), (1, (255, 255, 255))):
+        for i in range(4):
+            if pts[i] is not None and pts[(i + 1) % 4] is not None:
+                d.line([pts[i], pts[(i + 1) % 4]], fill=fill, width=width)
+    for i, p in enumerate(pts):
+        if p is not None:
+            d.ellipse([p[0] - 7, p[1] - 7, p[0] + 7, p[1] + 7], fill=MARK_COLORS[i], outline=(0, 0, 0), width=2)
+            d.text(p, str(i + 1), fill=(0, 0, 0), font=fsmall, anchor="mm")
+    return sum(p is not None for p in pts)
 
 
-def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met, ok, G, steps, n_params, ref_px,
+def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met, ok, G, steps, n_params, ref_s, ref_g, has_ref,
                 scale=1.0, bar_kind="grad", metric_every=30):
-    """imgs (L,nF,H,W,3) uint8; vals (L,nF,P); gt_vals (P,); met dict of (L,nF) arrays; ok (L,nF) bool; G (L,nF,P);
-    ref_px: list of L arrays (4,2) (reference pixels of that column) or None (loss without reference points).
+    """imgs (L,nF,H,W,3) uint8; vals (L,nF,P); gt_vals (P,); met dict of (L,nF) arrays; ok (L,nF) bool; G (L,nF,P).
 
-    Every column: sample render on top, GT render below it; both show the SAME four reference points of that column
-    (each image sits on a MARGIN-px frame so markers on the image border are drawn completely)."""
+    Reference points are 3D points fixed in the world (those of the GT view). Per column:
+        row 1 (sample): the points projected into the CURRENT sample camera of every frame (they move while it is optimised)
+        row 2 (GT)    : the same points projected into the GT camera (static)
+    ref_s (L,nF,4,2), ref_g (L,4,2) pixel coordinates (NaN = behind the camera); has_ref (L,) bool (False for P-MSE / SE3-geo).
+    Every image sits on a MARGIN-px frame so markers on the image border are drawn completely."""
     L, nF = imgs.shape[:2]
     P = n_params
     font, fsmall = _font(12), _font(10)
@@ -434,7 +480,7 @@ def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met,
     y_s = y_lab + LAB                                    # sample panel
     y_g = y_s + CW                                       # GT panel
     y_met = y_g + CW + 2
-    y_par = y_met + 32
+    y_par = y_met + 46
     y_bar = y_par + P * ROW + 8
     BAR_H = 100
     H = y_bar + BAR_H + 34
@@ -452,9 +498,11 @@ def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met,
         # --- GT column (left): clean GT image + legend
         cv.paste(gt_pil, (M, y_s + M))
         d.text((4, y_lab + 2), "GT camera", fill="black", font=font)
-        d.text((4, y_lab + 16), "(no reference points)", fill=(90, 90, 90), font=fsmall)
-        for j, t in enumerate(["row 1: sample (optimised)", "row 2: GT", "dots 1-2-3-4 = reference points",
-                               "same pixels in sample and GT", "green frame: converged"]):
+        d.text((4, y_lab + 16), "(clean image)", fill=(90, 90, 90), font=fsmall)
+        for j, t in enumerate(["row 1: sample camera (optimised)", "row 2: GT camera", "",
+                               "dots 1-4 = the 4 reference points", "of the GT view (fixed 3D points):",
+                               "row 2: seen from GT,", "row 1: seen from the sample", "camera of this frame", "",
+                               "green frame: converged"]):
             d.text((4, y_g + 8 + j * 14), t, fill=(60, 60, 60), font=fsmall)
         for j in range(4):
             x, y = 14 + j * 22, y_g + CW - 18
@@ -472,15 +520,14 @@ def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met,
             x0 = (li + 1) * CW
             d.text((x0 + 4, y_lab + 2), labels[li][:40], fill="black", font=fsmall)
             d.text((x0 + 4, y_lab + 16), modes_txt[li], fill=(0, 90, 160), font=fsmall)
-            # sample panel
             cv.paste(Image.fromarray(imgs[li, k]), (x0 + M, y_s + M))
             d.rectangle([x0 + M - 3, y_s + M - 3, x0 + M + IMG + 2, y_s + M + IMG + 2],      # just outside the image,
                         outline=(0, 170, 0) if ok[li, k] else (200, 0, 0), width=3)         # so markers never hide it
-            # GT panel (same reference points)
             cv.paste(gt_pil, (x0 + M, y_g + M))
-            if ref_px[li] is not None:
-                draw_refs(d, x0 + M, y_s + M, ref_px[li], fsmall)
-                draw_refs(d, x0 + M, y_g + M, ref_px[li], fsmall)
+            if has_ref[li]:
+                ns = draw_refs(d, x0 + M, y_s + M, ref_s[li, k], fsmall)
+                ng = draw_refs(d, x0 + M, y_g + M, ref_g[li], fsmall)
+                d.text((x0 + 4, y_met + 30), f"ref pts in view: sample {ns}/4  GT {ng}/4", fill=(90, 90, 90), font=fsmall)
             d.text((x0 + 4, y_met), f"DINO {met['dino'][li, k]:.3f}  NSO {met['nso'][li, k]:.3f}", fill="black", font=font)
             d.text((x0 + 4, y_met + 15), f"DCRE {met['dcre'][li, k]:.3f}  rot {met['rot'][li, k]:.1f}deg", fill="black", font=font)
             for p in range(P):
@@ -545,11 +592,11 @@ def run(args):
     seed_all(CFG["seed"])
     out = exp_dir("exp9")
     names, lrs = select_losses(args)
-    labels = [label(n, lrs[n], ascii_=True) for n in names]
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     assert modes and all(m in MODES for m in modes), f"--modes must be a comma-separated subset of {MODES}"
     P = args.n_params
-    rows = []
+    rows, tune_rows = [], []
+    grid = [float(x) for x in args.lr_grid.split(",") if x.strip()]
     for sc in load_manifest(args):
         name, unit = sc["name"], float(sc.get("unit", args.unit))
         sdir = out / name
@@ -562,13 +609,10 @@ def run(args):
         cam0 = cams_from_poses([p["src"] for p in pairs], unit)
         gt = cams_from_poses([p["gt"] for p in pairs], unit)
         B = n_cams(cam0)
-        pix_gt = ref_pixels(gt, scene_points(sc, name, pairs, unit, args), name) if "gt" in modes else None   # (B,3,4)
-        runs = build_runs(names, lrs, labels, modes, pix_gt)
+        pts_gt = scene_points(sc, name, pairs, unit, args) if "gt" in modes else None             # (B,4,3) scene units
+        pix_gt = ref_pixels(gt, pts_gt, name) if "gt" in modes else None                          # (B,3,4)
+        runs = build_runs(names, lrs, modes, gt, pix_gt, pts_gt)
         keys = [r["key"] for r in runs]
-        json.dump(dict(version=EXP9_VERSION, losses=names, runs=[dict(key=r["key"], loss=r["base"], mode=r["mode"], lr=r["lr"]) for r in runs],
-                       modes=modes, lr=lrs, steps=args.steps, n_params=P, T_SCALE=T_SCALE, PP_SCALE=PP_SCALE, unit=args.unit,
-                       snap_every=SNAP_EVERY, thresholds=dict(rot_deg=ROT_T, trans_frac=TRANS_FRAC, logf=LOGF_T)),
-                  open(out / "meta.json", "w"), indent=1)
         json.dump(dict(img=IMG, corner=P_CORN[:2].T.tolist(), third=P_THIRD[:2].T.tolist(),
                        gt=None if pix_gt is None else
                        [dict(pair=b, gt_idx=pairs[b].get("gt_idx", b), pixels=pix_gt[b, :2].T.tolist()) for b in range(B)]),
@@ -579,6 +623,18 @@ def run(args):
         thr = TRANS_FRAC * dm
         print(f"[{name}] {len(G['means'])} gaussians (SH {G['sh']}) | {B} pairs | unit {unit} | median GT depth "
               f"{float(dm.median()):.2f} scene units = {float(dm.median()) / unit:.2f} PLY units | {len(runs)} columns")
+        if not args.no_tune and not args.lr:                         # learning rate of every column: best of `grid`
+            best, tdf = tune_lrs(runs, cam0, gt, thr, P, args.steps, grid, name)
+            for r in runs:
+                r["lr"] = best[r["key"]]
+            tune_rows.append(tdf)
+            pd.concat(tune_rows).to_csv(out / "exp9_lr_tuning.csv", index=False)
+        for r in runs:
+            r["label"] = label(r["base"], r["lr"], ascii_=True)
+        json.dump(dict(version=EXP9_VERSION, losses=names, runs=[dict(key=r["key"], loss=r["base"], mode=r["mode"], lr=r["lr"]) for r in runs],
+                       modes=modes, lr_grid=grid, steps=args.steps, n_params=P, T_SCALE=T_SCALE, PP_SCALE=PP_SCALE, unit=args.unit,
+                       snap_every=SNAP_EVERY, thresholds=dict(rot_deg=ROT_T, trans_frac=TRANS_FRAC, logf=LOGF_T)),
+                  open(out / "meta.json", "w"), indent=1)
         snaps = {}
         for r in runs:
             snaps[r["key"]] = optimize9(r["fn"], cam0, gt, r["lr"], P, args.steps, SNAP_EVERY)
@@ -628,11 +684,15 @@ def run(args):
             loss_arr = np.stack([snaps[L]["loss"][:, b].cpu().numpy() for L in keys])
             imgs = (rgb.permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8).reshape(Ln, nF, IMG, IMG, 3)
             gt_u8 = (gt_rgb[0].permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+            has_ref = np.array([r["world"] is not None for r in runs])
+            Xw = torch.stack([r["world"][b] if r["world"] is not None else torch.zeros(4, 3, device=dev) for r in runs])   # (Ln,4,3)
+            ref_s = project_world(cams, Xw[:, None].expand(Ln, nF, 4, 3).reshape(-1, 4, 3)).reshape(Ln, nF, 4, 2).cpu().numpy()
+            ref_g = project_world(idx_cams(gt1, [0] * Ln), Xw).cpu().numpy()                                               # (Ln,4,2)
             gi, si = pairs[b].get("gt_idx", b), pairs[b].get("src_idx", b)
             head = f"{name} | pair {b}: src#{si} -> GT#{gi}"
             gif = sdir / f"{name}_pair{b:02d}_src{si}_gt{gi}.gif"
             compose_gif(gif, head, [r["label"] for r in runs], [MODE_TXT.get(r["mode"], "no reference points") for r in runs],
-                        imgs, vals, gt_u8, gt_vals, met, ok, bars, args.steps, P, [runs_px(r, b) for r in runs],
+                        imgs, vals, gt_u8, gt_vals, met, ok, bars, args.steps, P, ref_s, ref_g, has_ref,
                         args.gif_scale, args.bars, args.metric_every)
             for li, r in enumerate(runs):
                 for k in range(nF):
@@ -704,6 +764,10 @@ def main():
                     help="reference-point modes of Hard/Soft/SoftGrid, comma-separated subset of corner,third,gt "
                          "(corner = original 4 image corners, third = 4 points at IMG/3 and 2*IMG/3, "
                          "gt = pixels of the 3D points stored for the GT view)")
+    ap.add_argument("--lr-grid", default=",".join(f"{x:g}" for x in LR_GRID9), dest="lr_grid",
+                    help="learning rates tried for every column (loss x reference-point mode); the best one is used")
+    ap.add_argument("--no-tune", action="store_true", dest="no_tune",
+                    help="skip the per-column learning-rate tuning (use the exp8 table / --lr)")
     ap.add_argument("--points", default=None, help="object_points.json (per_view); default: points_ply inside pairs.json")
     ap.add_argument("--n-params", type=int, choices=[7, 9], default=9, dest="n_params")
     ap.add_argument("--steps", type=int, default=T_STEPS9)

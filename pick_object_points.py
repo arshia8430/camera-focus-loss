@@ -154,6 +154,12 @@ class Scene:
                                 depth_scene=p["depth"]) for p in self.picks])
 
 
+def placeholder(res, text):
+    im = Image.new("RGB", (res, res), (200, 200, 200))
+    ImageDraw.Draw(im).text((res // 20, res // 2), text, fill=(0, 0, 0))
+    return np.asarray(im)
+
+
 def coplanar_warning(P):
     if len(P) < 4:
         return ""
@@ -175,6 +181,12 @@ def build_app(args, items, ex):
         old = json.load(open(out))
         results["scenes"] = old.get("scenes", {})
     todo = [it for it in items if args.redo or it["name"] not in results["scenes"]]
+    skipped = [it["name"] for it in items if it not in todo]
+    if skipped:
+        print(f"Skipping scene(s) already saved in {out}: {skipped}  (use --redo to pick them again, or another --out)", flush=True)
+    if not todo:
+        print(f"Nothing to do: every scene is already in {out}. Use --redo to pick again, or give a new --out.", flush=True)
+        return None
     app = SimpleNamespace(scene=None, i=-1, total=len(todo), errors=[])          # single-user tool: plain module-level state
 
     def save_json():
@@ -222,7 +234,7 @@ def build_app(args, items, ex):
 
     def show(v, extra=""):
         s = app.scene
-        img = s.annotated(int(v)) if s else np.zeros((args.res, args.res, 3), np.uint8)
+        img = s.annotated(int(v)) if s else placeholder(args.res, "no scene loaded - see the message above")
         return img, status(extra), table()
 
     def on_click(v, evt: gr.SelectData):
@@ -304,6 +316,8 @@ def main():
         args.unit = ex.UNIT_DEFAULT
     items = ex.load_manifest(args)
     demo = build_app(args, items, ex)
+    if demo is None:
+        return
     demo.launch(share=args.share, server_port=args.port)
     print(f"JSON: {Path(args.out).resolve()}")
 

@@ -3,17 +3,19 @@ from __future__ import annotations
 
 from dataclasses import replace
 from time import perf_counter
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from eval_framework.cache import fingerprint_payload
+from eval_framework.checkpoint import write_partial_csv
 from eval_framework.optimization.runner import run_optimization_benchmark
 from eval_framework.registry import METRIC_REGISTRY
 from experiments.perturbations import build_pair_suite, compute_pose_errors_np
 
 
-def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache):
+def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache, checkpoints=None):
     settings = cfg.optimization
     if not settings.enabled or not settings.tune_learning_rates:
         return {}, pd.DataFrame(), "disabled", {}
@@ -63,10 +65,17 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
             ), visualization=replace(cfg.visualization, enabled=False),
                 evaluation=replace(cfg.evaluation, archive_scored_views=False))
             for lr in sorted(set(grid)):
+                trial_key = [name, variant, lr]
+                saved = checkpoints.load(trial_key) if checkpoints else None
+                if saved is not None:
+                    trials.append(saved)
+                    print(f"[{dataset_name}] resumed tuning {variant} lr={lr}", flush=True)
+                    continue
                 print(f"[{dataset_name}] tuning {variant} lr={lr}", flush=True)
                 started = perf_counter()
                 try:
-                    result = run_optimization_benchmark(bundles, [], tune_cfg, dataset_name, cache, {variant: lr})
+                    kwargs = {"checkpoints": checkpoints.child(fingerprint_payload({"trial": trial_key}))} if checkpoints else {}
+                    result = run_optimization_benchmark(bundles, [], tune_cfg, dataset_name, cache, {variant: lr}, **kwargs)
                 except (RuntimeError, ValueError, OSError) as exc:
                     errors[f"{name}:{variant}:{lr}"] = f"{type(exc).__name__}: {exc}"
                     for bundle in bundles.values():
@@ -77,14 +86,18 @@ def tune_learning_rates(adapter, cfg, dataset_name, evaluation_scene_ids, cache)
                 if final.empty:
                     errors[f"{name}:{variant}:{lr}"] = result.get("reason", "No usable tuning trials")
                     continue
-                trials.append({
+                trial = {
                     "optimizer": name, "loss_key": variant, "learning_rate": lr,
                     "pose_success": float(final.pose_success.mean()),
                     "median_log_error": float(np.log10(final.normalized_pose_error.clip(lower=1e-8)).median()),
                     "stable_speed": float(final.speed.mean()),
                     "n_samples": len(final), "n_scenes": int(final.scene.nunique()),
                     "steps": settings.tuning_steps, "status": result["status"], "elapsed_s": elapsed,
-                })
+                }
+                trials.append(trial)
+                if checkpoints:
+                    checkpoints.save(trial_key, trial)
+                    write_partial_csv(Path(cfg.output_dir) / dataset_name / "optimization_tuning.partial.csv", [pd.DataFrame(trials)])
     table = pd.DataFrame(trials)
     chosen = {}
     chosen_losses = {}

@@ -30,6 +30,13 @@ def archive_scored_views(cfg, dataset_name, frame, views, candidate_valid=None):
         frame[f"{role}_view_file"] = paths
 
 
+def archived_views_available(frame, dataset_dir):
+    """Check that a restored score table still has its referenced view files."""
+    return all((dataset_dir / relative).is_file()
+               for column in ("target_view_file", "candidate_view_file") if column in frame
+               for relative in frame[column].dropna().unique())
+
+
 def add_camera_columns(frame, target, candidate, unit):
     """Record calibrated camera parameters for every scored pair."""
     frame["scene_units_per_metre"] = unit

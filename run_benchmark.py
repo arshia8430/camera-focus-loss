@@ -38,6 +38,7 @@ def main() -> None:
     parser.add_argument("--intergs-root", type=Path, help="Override the local InteriorGS root")
     parser.add_argument("--intergs-mode", choices=["auto", "prerendered", "live"])
     parser.add_argument("--quick", action="store_true", help="Cap samples/steps for a fast verification run")
+    parser.add_argument("--resume", action="store_true", help="Save and reuse completed work in the same output directory")
     parser.add_argument("--strict", action="store_true", help="Fail if requested datasets, metrics, analyses, or optimizers are incomplete")
     args = parser.parse_args()
 
@@ -77,7 +78,7 @@ def main() -> None:
         cfg.visualization.num_samples = min(cfg.visualization.num_samples, 2)
 
     try:
-        manifest = run_pipeline(cfg)
+        manifest = run_pipeline(cfg, resume=True) if args.resume else run_pipeline(cfg)
     except (KeyError, ValueError) as exc:
         parser.error(str(exc))
     complete = requested_work_complete(manifest)

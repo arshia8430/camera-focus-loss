@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -9,11 +10,12 @@ import pandas as pd
 
 from eval_framework.cache import CacheManager, fingerprint_array_dict, fingerprint_payload
 from eval_framework.config import DatasetOptions, EvalConfig
+from eval_framework.checkpoint import write_partial_csv
 from eval_framework.datasets.base import SceneHandle
 from eval_framework.metrics.base import MetricContext, MetricResult
 from eval_framework.evaluation.view_reference import depth_view_reference
 from instance_metrics import instance_overlap
-from eval_framework.view_archive import archive_scored_views, add_camera_columns
+from eval_framework.view_archive import archive_scored_views, add_camera_columns, archived_views_available
 from experiments.perturbations import (
     build_pair_suite,
     build_sensitivity_suite,
@@ -138,6 +140,7 @@ def run_paired_protocol(
     cfg: EvalConfig,
     dataset_name: str,
     cache: CacheManager,
+    checkpoints=None,
 ) -> Tuple[pd.DataFrame, Dict[str, Dict[str, str]], Dict[Any, Dict[str, Any]]]:
     """Evaluate all metrics across sampled pairs for all scenes of one dataset."""
     ds_opts = cfg.dataset_options.get(dataset_name, DatasetOptions())
@@ -157,6 +160,18 @@ def run_paired_protocol(
             pair_limit = min(pair_limit, base + int(idx < extra))
             if pair_limit == 0:
                 break
+        saved = checkpoints.load(str(sc.scene_id)) if checkpoints else None
+        if saved is not None:
+            bundle, statuses = saved
+            if not archived_views_available(bundle["df"], Path(cfg.output_dir) / dataset_name):
+                archive_scored_views(cfg, dataset_name, bundle["df"], bundle["views"])
+            scene_bundles[sc.scene_id] = {**bundle, "handle": sc}
+            rows.append(bundle["df"])
+            for name, status in statuses.items():
+                scene_statuses.setdefault(name, []).append(status)
+            sc.release()
+            print(f"[{dataset_name}] resumed pairs for scene {sc.scene_id}", flush=True)
+            continue
         try:
             suite = build_pair_suite(sc, rng, pair_limit, ds_opts.perturbation_scales, ds_opts.n_anchors_per_scene)
             if "target_rgb" in suite and suite["target_rgb"] is not None:
@@ -232,6 +247,10 @@ def run_paired_protocol(
             print(f"[{dataset_name}] scene {sc.scene_id} failed: {exc}", flush=True)
         finally:
             sc.release()
+        if checkpoints and "error" not in scene_bundles[sc.scene_id]:
+            bundle = {key: value for key, value in scene_bundles[sc.scene_id].items() if key != "handle"}
+            checkpoints.save(str(sc.scene_id), (bundle, statuses))
+            write_partial_csv(Path(cfg.output_dir) / dataset_name / "pairs_metrics.partial.csv", rows)
 
     df_all = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
     overall_statuses = {}

@@ -913,3 +913,145 @@ def test_gpu_backbone_residency_is_exclusive(monkeypatch):
     assert first.device == "cpu" and second.device == "cuda"
     perceptual.release_perceptual_gpu()
     assert second.device == "cpu"
+
+
+def test_optimization_resume_reuses_completed_batch(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    from dataclasses import replace
+    import optim
+
+    class LiveAdapter(_MockAdapter):
+        def load_scene(self, scene_id):
+            scene = super().load_scene(scene_id)
+            scene.capabilities = replace(scene.capabilities, optimization=True)
+            return scene
+
+    options = DatasetOptions(scenes=[1], n_pairs_per_scene=6)
+    cfg = EvalConfig(image_size=32, output_dir=str(tmp_path), datasets=["mock_synth"],
+                     dataset_options={"mock_synth": options})
+    cfg.metrics.geometric = ["Hard", "Soft"]
+    cfg.metrics.image = ["MSE"]
+    cfg.metrics.perceptual = []
+    cfg.metrics.region = []
+    cfg.evaluation.sensitivity.enabled = False
+    cfg.evaluation.separability.enabled = False
+    cfg.evaluation.archive_scored_views = True
+    cfg.optimization.metrics = ["Hard", "Soft"]
+    cfg.optimization.max_samples = 2
+    cfg.optimization.steps = 3
+    cfg.optimization.snap_every = 1
+    cfg.visualization.enabled = False
+    adapter = {"mock_synth": LiveAdapter(options, 32)}
+    original = optim.optimize
+    calls = []
+
+    def interrupted(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(optim, "optimize", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_pipeline(cfg, dataset_adapters=adapter, resume=True)
+    partial = pd.read_csv(tmp_path / "mock_synth" / "optimization_final.partial.csv")
+    assert set(partial.optimizer) == {"Hard"}
+    calls.clear()
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(optim, "optimize", counted)
+    run_pipeline(cfg, dataset_adapters=adapter, resume=True)
+    assert len(calls) == 1
+    final = pd.read_csv(tmp_path / "mock_synth" / "optimization_final.csv")
+    assert final.groupby("optimizer").size().to_dict() == {"Hard": 2, "Soft": 2}
+    assert not final.duplicated(["sample_uid", "optimizer"]).any()
+    pd.testing.assert_frame_equal(final[final.optimizer == "Hard"].reset_index(drop=True), partial)
+    calls.clear()
+    run_pipeline(cfg, dataset_adapters=adapter, resume=True)
+    assert calls == []
+    report = tmp_path / "mock_synth" / "report.md"
+    report.unlink()
+    run_pipeline(cfg, dataset_adapters=adapter, resume=True)
+    assert report.is_file() and calls == []
+    cfg.optimization.steps += 1
+    with pytest.raises(ValueError, match="configuration differs"):
+        run_pipeline(cfg, dataset_adapters=adapter, resume=True)
+
+
+def test_kaggle_worker_saves_progress_before_exit(tmp_path):
+    import subprocess
+    import time
+    from zipfile import ZipFile
+
+    run = tmp_path / "run"
+    code = ('from pathlib import Path; import time; '
+            f'root=Path({str(run)!r}); '
+            '(root / "pairs_metrics.csv").write_text("score\\n1\\n"); '
+            'time.sleep(3); '
+            '(root / "manifest.json").write_text(\'{"validation_complete": true}\')')
+    command = [sys.executable, "-m", "scripts.kaggle_worker", "--out", str(run), "--interval", "1",
+               "--", sys.executable, "-c", code]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    partial = tmp_path / "run-latest-numerical.zip"
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if partial.is_file():
+                with ZipFile(partial) as archive:
+                    if "pairs_metrics.csv" in archive.namelist():
+                        assert process.poll() is None
+                        break
+            time.sleep(.1)
+        else:
+            pytest.fail("No numerical snapshot while worker was running")
+        output, _ = process.communicate(timeout=10)
+        assert process.returncode == 0, output.decode()
+        assert json.loads((run / "execution_status.json").read_text())["status"] == "complete"
+        with ZipFile(tmp_path / "run.zip") as archive:
+            assert {"pairs_metrics.csv", "manifest.json", "execution_status.json"} <= set(archive.namelist())
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=10)
+
+
+def test_tuning_resume_reuses_completed_rate(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from eval_framework.checkpoint import Checkpoints
+    from eval_framework.optimization import tuning
+
+    class TunableAdapter(_MockAdapter):
+        def load_scene(self, scene_id):
+            scene = super().load_scene(scene_id)
+            scene.capabilities = replace(scene.capabilities, optimization=True)
+            return scene
+
+    options = DatasetOptions(scenes=[1], tuning_scenes=[2], n_pairs_per_scene=6)
+    cfg = EvalConfig(output_dir=str(tmp_path), datasets=["mock_synth"], dataset_options={"mock_synth": options})
+    cfg.optimization.tune_learning_rates = True
+    cfg.optimization.metrics = ["Hard"]
+    cfg.optimization.tuning_rates = [0.01, 0.02]
+    checkpoints = Checkpoints.for_run(cfg).child("tuning")
+    seen = []
+
+    def benchmark(bundles, metrics, config, dataset, cache, rates, **kwargs):
+        lr = rates["Hard"]
+        seen.append(lr)
+        if lr == 0.02 and len(seen) == 2:
+            raise KeyboardInterrupt
+        return {"status": "ok", "final": pd.DataFrame({"scene": [2], "pose_success": [lr == 0.02],
+                                                        "normalized_pose_error": [1.0], "speed": [0.5]})}
+
+    monkeypatch.setattr(tuning, "run_optimization_benchmark", benchmark)
+    adapter = TunableAdapter(options, 64)
+    with pytest.raises(KeyboardInterrupt):
+        tuning.tune_learning_rates(adapter, cfg, "mock_synth", [1], None, checkpoints=checkpoints)
+    partial = pd.read_csv(tmp_path / "mock_synth" / "optimization_tuning.partial.csv")
+    assert partial.learning_rate.tolist() == [0.01]
+    selected, table, status, _ = tuning.tune_learning_rates(adapter, cfg, "mock_synth", [1], None, checkpoints=checkpoints)
+    assert seen == [0.01, 0.02, 0.02]
+    assert selected == {"Hard": 0.02} and status == "ok"
+    assert len(table) == 2

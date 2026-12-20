@@ -8,14 +8,15 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from eval_framework.cache import CacheManager
+from eval_framework.cache import CacheManager, fingerprint_array_dict
+from eval_framework.checkpoint import write_partial_csv
 from eval_framework.config import EvalConfig
 from eval_framework.metrics.base import MetricContext
 from eval_framework.metrics.geometric import resolve_loss_key, camera_loss_in_metres
 from eval_framework.metrics.image import mse_pyramid_objective
 from eval_framework.metrics.perceptual import LPIPSMetric
 from eval_framework.registry import METRIC_REGISTRY
-from eval_framework.view_archive import archive_scored_views, score_archived_rgb
+from eval_framework.view_archive import archive_scored_views, score_archived_rgb, archived_views_available
 from experiments.perturbations import cam_to_numpy
 from experiments.protocols import _render_and_cache_views, _view_references, evaluate_metric_suite
 
@@ -111,6 +112,8 @@ def run_optimization_benchmark(
     cache: CacheManager,
     learning_rates: Optional[Dict[str, float]] = None,
     selected_loss_keys: Optional[Dict[str, str]] = None,
+    checkpoints=None,
+    partial_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Run existing `optim.optimize` across selected losses and evaluate all metrics on recovered views."""
     opt_cfg = cfg.optimization
@@ -372,7 +375,30 @@ def run_optimization_benchmark(
                 {key: value[pick:pick + 1] for key, value in t_cam.items()},
                 sc_samples[pick]["sample_uid"], opt_cfg.gradient_check_eps,
             ))
+        camera_key = (fingerprint_array_dict(cam_to_numpy(t_cam)),
+                      fingerprint_array_dict(cam_to_numpy(i_cam))) if checkpoints else None
         for opt_label, loss_key, objective, rgb_loss in active_losses:
+            lr = (learning_rates or {}).get(opt_label, opt_cfg.image_lr if rgb_loss else opt_cfg.lr)
+            checkpoint_key = [str(scene_id), batch_id, opt_label, loss_key, lr, camera_key,
+                              [sample["sample_uid"] for sample in sc_samples]]
+            saved = checkpoints.load(checkpoint_key) if checkpoints else None
+            if saved is not None and all(archived_views_available(frame, Path(cfg.output_dir) / dataset_name)
+                                         for frame in saved["trajectory"]):
+                traj_rows.extend(saved["trajectory"])
+                final_rows.append(saved["final"])
+                objective_rows.append(saved["trace"])
+                threshold_rows.extend(saved["thresholds"])
+                if saved["finite"]:
+                    completed[opt_label] += 1
+                    completed_scenes[opt_label].add(scene_id)
+                else:
+                    skipped[opt_label].add(f"Scene {scene_id}: nonfinite objective or acceptance scores")
+                for uid, record in saved["visuals"].items():
+                    visual_records[uid]["optimized"][opt_label] = record["optimized"]
+                    visual_records[uid]["snapshots_rgb"][opt_label] = record["snapshots"]
+                print(f"[{dataset_name}] resumed scene {scene_id} batch {batch_id} {opt_label}", flush=True)
+                continue
+            traj_start, threshold_start = len(traj_rows), len(threshold_rows)
             if loss_key == "Reproj-px" and pts is None:
                 skipped[opt_label].add("3D points unavailable")
                 continue
@@ -424,7 +450,6 @@ def run_optimization_benchmark(
             snaps: List[Dict[str, torch.Tensor]] = []
             objective_trace, acceptance_trace = [], []
             camera_trace = [] if cfg.evaluation.archive_scored_views else None
-            lr = (learning_rates or {}).get(opt_label, opt_cfg.image_lr if rgb_loss else opt_cfg.lr)
             if dev.type == "cuda":
                 torch.cuda.synchronize()
             started = perf_counter()
@@ -445,7 +470,8 @@ def run_optimization_benchmark(
             objectives = torch.stack(objective_trace).cpu().numpy()
             acceptance = (torch.stack(acceptance_trace).cpu().numpy() if acceptance_trace
                           else np.full_like(objectives, np.nan))
-            if np.isfinite(objectives).all() and (guard is None or np.isfinite(acceptance).all()):
+            finite = bool(np.isfinite(objectives).all() and (guard is None or np.isfinite(acceptance).all()))
+            if finite:
                 completed[opt_label] += 1
                 completed_scenes[opt_label].add(scene_id)
             else:
@@ -545,6 +571,20 @@ def run_optimization_benchmark(
                     ),
                     "row": df_fin.iloc[idx_s].to_dict(),
                 }
+            if checkpoints:
+                visuals = {s["sample_uid"]: {
+                    "optimized": visual_records[s["sample_uid"]]["optimized"][opt_label],
+                    "snapshots": visual_records[s["sample_uid"]]["snapshots_rgb"][opt_label],
+                } for s in sc_samples if s["sample_uid"] in visual_records}
+                checkpoints.save(checkpoint_key, {"trajectory": traj_rows[traj_start:], "final": df_fin,
+                    "trace": trace_frame, "thresholds": threshold_rows[threshold_start:],
+                    "finite": finite, "visuals": visuals})
+                if partial_dir is not None:
+                    write_partial_csv(partial_dir / "optimization_final.partial.csv", final_rows)
+                    write_partial_csv(partial_dir / "optimization_trajectory.partial.csv", traj_rows)
+                    write_partial_csv(partial_dir / "optimization_objective_trace.partial.csv", objective_rows)
+                    write_partial_csv(partial_dir / "optimization_thresholds.partial.csv", threshold_rows)
+                print(f"[{dataset_name}] checkpoint saved: scene {scene_id} batch {batch_id} {opt_label}", flush=True)
         if last_batch:
             sc.release()
 
@@ -552,8 +592,24 @@ def run_optimization_benchmark(
     df_final = pd.concat(final_rows, ignore_index=True) if final_rows else pd.DataFrame()
     if deferred_metrics and not df_traj.empty:
         print(f"[{dataset_name}] batched perceptual checkpoint evaluation", flush=True)
-        df_traj, _ = score_archived_rgb(df_traj, Path(cfg.output_dir) / dataset_name,
-                                        dataset_name, deferred_metrics, cache)
+        if checkpoints:
+            for metric in deferred_metrics:
+                name = metric.spec.name
+                columns = ["sample_uid", "optimizer", "step", "target_view_file", "candidate_view_file"]
+                row_hashes = pd.util.hash_pandas_object(df_traj[columns], index=False).to_numpy()
+                key = ["deferred", name, fingerprint_array_dict({"rows": row_hashes})]
+                saved = checkpoints.load(key)
+                if saved is None:
+                    scored, _ = score_archived_rgb(df_traj, Path(cfg.output_dir) / dataset_name,
+                                                  dataset_name, [metric], cache)
+                    saved = scored[name].to_numpy()
+                    checkpoints.save(key, saved)
+                df_traj[name] = saved
+                if partial_dir is not None:
+                    write_partial_csv(partial_dir / "optimization_trajectory.partial.csv", [df_traj])
+        else:
+            df_traj, _ = score_archived_rgb(df_traj, Path(cfg.output_dir) / dataset_name,
+                                            dataset_name, deferred_metrics, cache)
         names = [metric.spec.name for metric in deferred_metrics]
         keys = ["scene", "sample_uid", "optimizer", "step"]
         if not df_final.empty:

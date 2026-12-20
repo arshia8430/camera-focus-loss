@@ -13,6 +13,7 @@ import pandas as pd
 
 import eval_framework.datasets  # noqa: F401 - registers built-in dataset adapters
 from eval_framework.cache import CacheManager
+from eval_framework.checkpoint import Checkpoints
 from eval_framework.config import DatasetOptions, EvalConfig, save_config
 from eval_framework.evaluation import (
     compute_correlation_matrix,
@@ -38,7 +39,7 @@ from eval_framework.visualization import (
     render_pair_cards,
 )
 from experiments.protocols import run_paired_protocol, run_sensitivity_protocol, run_separability_protocol
-from eval_framework.view_archive import add_camera_columns
+from eval_framework.view_archive import add_camera_columns, archived_views_available
 
 
 def _seed_everything(seed: int) -> None:
@@ -103,6 +104,7 @@ def _optimization_summary(frame, metric_specs, group_columns):
 def run_pipeline(
     cfg: EvalConfig,
     dataset_adapters: Optional[Dict[str, Any]] = None,
+    resume: bool = False,
 ) -> Dict[str, Any]:
     """Execute the full benchmark across configured datasets, metrics, optimization, visuals, and reports."""
     for key in cfg.datasets:
@@ -115,6 +117,7 @@ def run_pipeline(
     _seed_everything(cfg.seed)
     out_root = Path(cfg.output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
+    checkpoints = Checkpoints.for_run(cfg) if resume else None
     save_config(cfg, out_root / "resolved_config.json")
     human_profile = (load_threshold_profile(cfg.evaluation.human_threshold_profile, cfg.image_size)
                      if cfg.evaluation.human_threshold_profile else None)
@@ -149,6 +152,21 @@ def run_pipeline(
         if ds_name in seen:
             raise ValueError(f"Dataset {ds_name!r} selected more than once through aliases")
         seen.add(ds_name)
+        ds_checkpoints = checkpoints.child(ds_name) if checkpoints else None
+        saved_dataset = ds_checkpoints.load("dataset_complete") if ds_checkpoints else None
+        if saved_dataset is not None and all((out_root / ds_name / path).is_file()
+                                             for path in saved_dataset["artifacts"]):
+            print(f"[{ds_name}] resumed completed dataset", flush=True)
+            dataset_statuses.append(saved_dataset["status"])
+            manifest_datasets[ds_name] = saved_dataset["manifest"]
+            for frames, key in ((cross_sep_frames, "separability"), (cross_rank_frames, "ranking"),
+                                (cross_opt_frames, "optimization"), (cross_dist_frames, "distribution"),
+                                (human_summary_frames, "human")):
+                if key in saved_dataset["cross"]:
+                    frames.append(saved_dataset["cross"][key])
+            continue
+        cross_start = [len(frames) for frames in (cross_sep_frames, cross_rank_frames, cross_opt_frames,
+                                                  cross_dist_frames, human_summary_frames)]
 
         options = cfg.dataset_options[ds_name]
         opt_overrides = {key: value for key, value in {
@@ -197,7 +215,8 @@ def run_pipeline(
         print(f"[{ds_name}] evaluating {len(scene_handles)} scenes", flush=True)
         started = perf_counter()
         try:
-            df_pairs, statuses, scene_bundles = run_paired_protocol(scene_handles, metrics, cfg, ds_name, cache)
+            df_pairs, statuses, scene_bundles = run_paired_protocol(scene_handles, metrics, cfg, ds_name, cache,
+                checkpoints=ds_checkpoints.child("pairs") if ds_checkpoints else None)
         except (RuntimeError, OSError, ValueError) as exc:
             reason = f"Paired evaluation failed: {type(exc).__name__}: {exc}"
             for handle in scene_handles:
@@ -214,6 +233,7 @@ def run_pipeline(
             manifest_datasets[ds_name] = {"status": "unavailable", "reason": msg, "capabilities": caps, "scene_errors": scene_errors}
             continue
         df_pairs.to_csv(ds_dir / "pairs_metrics.csv", index=False)
+        (ds_dir / "pairs_metrics.partial.csv").unlink(missing_ok=True)
         coverage_rows = _metric_coverage("pairs", df_pairs, metric_specs)
         camera_rows = []
         for bundle in scene_bundles.values():
@@ -257,8 +277,14 @@ def run_pipeline(
         print(f"[{ds_name}] sensitivity analysis", flush=True)
         started = perf_counter()
         try:
-            df_sens = run_sensitivity_protocol(
-                [b["handle"] for b in scene_bundles.values()], metrics, cfg, ds_name, cache)
+            df_sens = ds_checkpoints.load("sensitivity") if ds_checkpoints else None
+            if df_sens is None or not archived_views_available(df_sens, ds_dir):
+                df_sens = run_sensitivity_protocol(
+                    [b["handle"] for b in scene_bundles.values()], metrics, cfg, ds_name, cache)
+                if ds_checkpoints:
+                    ds_checkpoints.save("sensitivity", df_sens)
+            else:
+                print(f"[{ds_name}] resumed sensitivity analysis", flush=True)
         except (RuntimeError, OSError, ValueError) as exc:
             stage_errors["sensitivity"] = f"{type(exc).__name__}: {exc}"
             df_sens = pd.DataFrame()
@@ -297,7 +323,14 @@ def run_pipeline(
             print(f"[{ds_name}] separability analysis", flush=True)
             started = perf_counter()
             try:
-                sep_pairs, sep_coverage = run_separability_protocol(scene_bundles, metrics, cfg, ds_name, cache)
+                saved = ds_checkpoints.load("separability") if ds_checkpoints else None
+                if saved is None or not archived_views_available(saved[0], ds_dir):
+                    sep_pairs, sep_coverage = run_separability_protocol(scene_bundles, metrics, cfg, ds_name, cache)
+                    if ds_checkpoints:
+                        ds_checkpoints.save("separability", (sep_pairs, sep_coverage))
+                else:
+                    sep_pairs, sep_coverage = saved
+                    print(f"[{ds_name}] resumed separability analysis", flush=True)
             except (RuntimeError, OSError, ValueError) as exc:
                 stage_errors["separability"] = f"{type(exc).__name__}: {exc}"
                 sep_pairs = pd.DataFrame()
@@ -327,19 +360,29 @@ def run_pipeline(
         # 3. Optimization experiment
         started = perf_counter()
         try:
-            tuned_lrs, tuning_df, tuning_status, tuning_detail = tune_learning_rates(
-                adapter, cfg, ds_name, evaluation_ids, cache)
+            saved = ds_checkpoints.load("tuning_complete") if ds_checkpoints else None
+            if saved is None:
+                saved = tune_learning_rates(adapter, cfg, ds_name, evaluation_ids, cache,
+                    checkpoints=ds_checkpoints.child("tuning") if ds_checkpoints else None)
+                if ds_checkpoints:
+                    ds_checkpoints.save("tuning_complete", saved)
+            else:
+                print(f"[{ds_name}] resumed tuning results", flush=True)
+            tuned_lrs, tuning_df, tuning_status, tuning_detail = saved
         except (RuntimeError, OSError) as exc:
             stage_errors["tuning"] = f"{type(exc).__name__}: {exc}"
             tuned_lrs, tuning_df, tuning_status, tuning_detail = {}, pd.DataFrame(), "unavailable", {"reason": str(exc)}
         timings["tuning"] = perf_counter() - started
         if cfg.optimization.tune_learning_rates and cfg.optimization.enabled:
             tuning_df.to_csv(ds_dir / "optimization_tuning.csv", index=False)
+            (ds_dir / "optimization_tuning.partial.csv").unlink(missing_ok=True)
         print(f"[{ds_name}] optimization benchmark", flush=True)
         started = perf_counter()
         try:
             opt_res = run_optimization_benchmark(scene_bundles, metrics, cfg, ds_name, cache, tuned_lrs,
-                                                 tuning_detail.get("selected_loss_keys"))
+                                                 tuning_detail.get("selected_loss_keys"),
+                                                 checkpoints=ds_checkpoints.child("optimization") if ds_checkpoints else None,
+                                                 partial_dir=ds_dir if ds_checkpoints else None)
         except (RuntimeError, OSError, ValueError) as exc:
             stage_errors["optimization"] = f"{type(exc).__name__}: {exc}"
             opt_res = {"status": "unavailable", "reason": stage_errors["optimization"]}
@@ -366,6 +409,9 @@ def run_pipeline(
             opt_res["summary"] = opt_summary.copy()
             opt_summary.insert(0, "dataset", ds_name)
             cross_opt_frames.append(opt_summary)
+        if opt_res.get("status") in {"ok", "partial"}:
+            for path in ds_dir.glob("optimization_*.partial.csv"):
+                path.unlink()
         if cfg.optimization.enabled:
             coverage_rows.extend(_metric_coverage("optimization", opt_res.get("trajectory", pd.DataFrame()), metric_specs))
         coverage_df = pd.DataFrame(coverage_rows)
@@ -507,6 +553,16 @@ def run_pipeline(
                                    ("unavailable" if cfg.evaluation.correlations else "disabled")),
             "reports": report_paths,
         }
+        if ds_checkpoints and not stage_errors:
+            cross = {}
+            for frames, key, start in zip((cross_sep_frames, cross_rank_frames, cross_opt_frames,
+                                           cross_dist_frames, human_summary_frames),
+                                          ("separability", "ranking", "optimization", "distribution", "human"), cross_start):
+                if len(frames) > start:
+                    cross[key] = frames[-1]
+            ds_checkpoints.save("dataset_complete", {"manifest": manifest_datasets[ds_name],
+                                                     "status": dataset_statuses[-1], "cross": cross,
+                                                     "artifacts": [p.relative_to(ds_dir).as_posix() for p in ds_dir.rglob("*") if p.is_file()]})
 
     if human_summary_frames:
         pd.concat(human_summary_frames, ignore_index=True).to_csv(out_root / "cross_dataset_human_alignment.csv", index=False)

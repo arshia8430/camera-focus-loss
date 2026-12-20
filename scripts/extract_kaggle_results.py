@@ -18,8 +18,11 @@ def extract_results(notebook: Path, destination: Path) -> int:
     payloads = [output["data"][MIME] for cell in data["cells"]
                 for output in cell.get("outputs", []) if MIME in output.get("data", {})]
     if not payloads:
-        raise ValueError("No numerical archive found. Run the archive cell and save the notebook.")
-    payload = payloads[-1]
+        raise ValueError("No numerical archive found. Run the benchmark or archive cell and save the notebook.")
+    # A running notebook may contain a newer periodic snapshot in an earlier
+    # cell than an archive from an older execution in the final cell.
+    timestamped = [payload for payload in payloads if payload.get("created_at")]
+    payload = max(timestamped, key=lambda value: value["created_at"]) if timestamped else payloads[-1]
     if payload.get("version") != 1:
         raise ValueError("Unsupported archive version")
     raw = base64.b64decode(payload["archive"], validate=True)

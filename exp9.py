@@ -462,7 +462,7 @@ def draw_refs(d, ox, oy, px, fsmall):
 
 
 def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met, ok, G, steps, n_params, ref_s, ref_g, has_ref,
-                scale=1.0, bar_kind="grad", metric_every=30):
+                scale=1.0, bar_kind="grad", metric_every=30, extra=None):
     """imgs (L,nF,H,W,3) uint8; vals (L,nF,P); gt_vals (P,); met dict of (L,nF) arrays; ok (L,nF) bool; G (L,nF,P).
 
     Reference points are 3D points fixed in the world (those of the GT view). Per column:
@@ -480,7 +480,7 @@ def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met,
     y_s = y_lab + LAB                                    # sample panel
     y_g = y_s + CW                                       # GT panel
     y_met = y_g + CW + 2
-    y_par = y_met + 46
+    y_par = y_met + 60
     y_bar = y_par + P * ROW + 8
     BAR_H = 100
     H = y_bar + BAR_H + 34
@@ -528,6 +528,8 @@ def compose_gif(path, head, labels, modes_txt, imgs, vals, gt_img, gt_vals, met,
                 ns = draw_refs(d, x0 + M, y_s + M, ref_s[li, k], fsmall)
                 ng = draw_refs(d, x0 + M, y_g + M, ref_g[li], fsmall)
                 d.text((x0 + 4, y_met + 30), f"ref pts in view: sample {ns}/4  GT {ng}/4", fill=(90, 90, 90), font=fsmall)
+            if extra is not None and extra[li] is not None:                        # optional per-frame diagnostics line
+                d.text((x0 + 4, y_met + 44), extra[li][k], fill=(0, 90, 160), font=fsmall)
             d.text((x0 + 4, y_met), f"DINO {met['dino'][li, k]:.3f}  NSO {met['nso'][li, k]:.3f}", fill="black", font=font)
             d.text((x0 + 4, y_met + 15), f"DCRE {met['dcre'][li, k]:.3f}  rot {met['rot'][li, k]:.1f}deg", fill="black", font=font)
             for p in range(P):
@@ -587,11 +589,14 @@ def load_manifest(args):
 # ======================================================================================
 # Stage run
 # ======================================================================================
-def run(args):
+def run(args, make_runs=None, extra_fn=None, tag="exp9"):
+    """make_runs(args, gt, cam0, pix_gt, pts_gt, modes) -> list of run dicts replaces build_runs (used by exp9_human.py);
+    a run dict may carry label_fn(lr) -> GIF label. extra_fn(runs, snaps, gt, b) -> {run key: [one short string per GIF frame]}
+    adds a text line under the metrics of that column. tag = results sub-directory."""
     from exp8 import DEPTH_RES, label, pair_metrics            # same NSO / DCRE code as experiment 8
     seed_all(CFG["seed"])
-    out = exp_dir("exp9")
-    names, lrs = select_losses(args)
+    out = exp_dir(tag)
+    names, lrs = select_losses(args) if make_runs is None else ([], {})
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     assert modes and all(m in MODES for m in modes), f"--modes must be a comma-separated subset of {MODES}"
     P = args.n_params
@@ -611,7 +616,7 @@ def run(args):
         B = n_cams(cam0)
         pts_gt = scene_points(sc, name, pairs, unit, args) if "gt" in modes else None             # (B,4,3) scene units
         pix_gt = ref_pixels(gt, pts_gt, name) if "gt" in modes else None                          # (B,3,4)
-        runs = build_runs(names, lrs, modes, gt, pix_gt, pts_gt)
+        runs = build_runs(names, lrs, modes, gt, pix_gt, pts_gt) if make_runs is None else make_runs(args, gt, cam0, pix_gt, pts_gt, modes)
         keys = [r["key"] for r in runs]
         json.dump(dict(img=IMG, corner=P_CORN[:2].T.tolist(), third=P_THIRD[:2].T.tolist(),
                        gt=None if pix_gt is None else
@@ -630,7 +635,7 @@ def run(args):
             tune_rows.append(tdf)
             pd.concat(tune_rows).to_csv(out / "exp9_lr_tuning.csv", index=False)
         for r in runs:
-            r["label"] = label(r["base"], r["lr"], ascii_=True)
+            r["label"] = r["label_fn"](r["lr"]) if r.get("label_fn") else label(r["base"], r["lr"], ascii_=True)
         json.dump(dict(version=EXP9_VERSION, losses=names, runs=[dict(key=r["key"], loss=r["base"], mode=r["mode"], lr=r["lr"]) for r in runs],
                        modes=modes, lr_grid=grid, steps=args.steps, n_params=P, T_SCALE=T_SCALE, PP_SCALE=PP_SCALE, unit=args.unit,
                        snap_every=SNAP_EVERY, thresholds=dict(rot_deg=ROT_T, trans_frac=TRANS_FRAC, logf=LOGF_T)),
@@ -684,6 +689,7 @@ def run(args):
             loss_arr = np.stack([snaps[L]["loss"][:, b].cpu().numpy() for L in keys])
             imgs = (rgb.permute(0, 2, 3, 1).cpu().numpy() * 255).astype(np.uint8).reshape(Ln, nF, IMG, IMG, 3)
             gt_u8 = (gt_rgb[0].permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
+            extra = extra_fn(runs, snaps, gt, b) if extra_fn else {}
             has_ref = np.array([r["world"] is not None for r in runs])
             Xw = torch.stack([r["world"][b] if r["world"] is not None else torch.zeros(4, 3, device=dev) for r in runs])   # (Ln,4,3)
             ref_s = project_world(cams, Xw[:, None].expand(Ln, nF, 4, 3).reshape(-1, 4, 3)).reshape(Ln, nF, 4, 2).cpu().numpy()
@@ -693,7 +699,7 @@ def run(args):
             gif = sdir / f"{name}_pair{b:02d}_src{si}_gt{gi}.gif"
             compose_gif(gif, head, [r["label"] for r in runs], [MODE_TXT.get(r["mode"], "no reference points") for r in runs],
                         imgs, vals, gt_u8, gt_vals, met, ok, bars, args.steps, P, ref_s, ref_g, has_ref,
-                        args.gif_scale, args.bars, args.metric_every)
+                        args.gif_scale, args.bars, args.metric_every, [extra.get(r["key"]) for r in runs])
             for li, r in enumerate(runs):
                 for k in range(nF):
                     row = dict(scene=name, pair=b, gt_idx=gi, src_idx=si, loss=r["key"], base_loss=r["base"], ref_mode=r["mode"],
@@ -717,8 +723,8 @@ def run(args):
 # ======================================================================================
 # Stage analyze: per-scene curves + summary table
 # ======================================================================================
-def analyze(args):
-    out = exp_dir("exp9")
+def analyze(args, tag="exp9"):
+    out = exp_dir(tag)
     df = pd.read_csv(out / "exp9_metrics.csv")
     meta = json.load(open(out / "meta.json"))
     runs = meta.get("runs") or [dict(key=n, loss=n, mode="-") for n in meta["losses"]]
@@ -751,8 +757,8 @@ def analyze(args):
     print(summ.round(3).to_string(index=False))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def make_parser(description=None):
+    ap = argparse.ArgumentParser(description=description or __doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--stage", choices=["run", "analyze", "all"], default="all")
     ap.add_argument("--out", default=None, help="results directory (default ./results or $FOCUS_RESULTS)")
     ap.add_argument("--manifest", default=None, help="JSON list of {name, ply, pairs[, unit, max_pairs]}")
@@ -782,7 +788,11 @@ def main():
                     help="cameras per gsplat call; lower it (e.g. 2-4) if CUDA runs out of memory")
     ap.add_argument("--bars", choices=["grad", "update"], default="grad",
                     help="bar charts in the GIF: raw gradient dLoss/dparam (default) or the Adam step actually applied")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = make_parser().parse_args()
     assert args.metric_every % SNAP_EVERY == 0, f"--metric-every must be a multiple of {SNAP_EVERY}"
     globals()["RENDER_BS"] = args.render_bs
     if args.out:

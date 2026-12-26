@@ -15,6 +15,7 @@ Start with [the method](documents/METHOD.md) and [the experiment guide](document
 
 - Select framework threshold settings with `thresholds_file`; the current Kaggle default is `configs/thresholds/default.yaml`. Use the resolved configuration for reproducibility and preserve existing legacy experiment defaults.
 - Human-view acceptability saved by `scripts.run_human_alignment` uses the independently rated study stimuli. Keep its threshold profiles separate from pose recovery and independent separability reference labels. Treat single-scene or incomplete-rater calibration as preliminary and retain held-out block and participant validation.
+- In the human-aligned metric-selection subtask, first select and validate the evaluation metric by its agreement with independently collected human ratings of the same view pairs. Use ordinal ranking agreement for graded similarity, and acceptance AUC and held-out balanced accuracy for calibrated decisions. Only then compare optimizer outputs on common targets, initial cameras and checkpoints using the selected metric. Keep selection independent of which loss benefits. Treat depth, IoU, Dice and pose metrics as complementary references; agreement with those references is not evidence of human agreement by itself. A single-room pilot is exploratory until validated on new scenes or rated optimization outputs.
 
 ## Experiments
 

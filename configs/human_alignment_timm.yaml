@@ -1,0 +1,5 @@
+# Use timm's ViT-B/16 weights for the human study. The scored encoder ID is
+# recorded with the results so its thresholds are tied to this checkpoint.
+metrics:
+  checkpoints:
+    dinov3: "hf-hub:timm/vit_base_patch16_dinov3.lvd1689m"

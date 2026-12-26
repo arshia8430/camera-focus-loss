@@ -40,6 +40,44 @@ from experiments.perturbations import (
 )
 
 
+def test_dinov3_timm_preset_scores_cls_cosine(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from eval_framework.metrics import perceptual
+
+    class FakeBackbone(torch.nn.Module):
+        def forward_features(self, images):
+            cls = images[:, :2, 0, 0]
+            patch = torch.ones_like(cls)
+            return torch.stack([cls, patch], dim=1)
+
+    model_ids = []
+
+    def create_model(checkpoint, *, pretrained):
+        assert pretrained
+        model_ids.append(checkpoint)
+        return FakeBackbone()
+
+    data = SimpleNamespace(
+        resolve_model_data_config=lambda model: {},
+        create_transform=lambda **kwargs: lambda image: torch.tensor(np.asarray(image)).permute(2, 0, 1),
+    )
+    monkeypatch.setitem(sys.modules, "timm", SimpleNamespace(create_model=create_model, data=data))
+    monkeypatch.setattr(perceptual, "_MODEL_CACHE", {})
+    monkeypatch.setattr(perceptual, "_require_torch", lambda: (torch, torch.device("cpu")))
+    cfg = load_config(Path(__file__).resolve().parents[1] / "configs/human_alignment_timm.yaml")
+    metrics = build_selected_metrics(cfg)
+    assert len(metrics) == 24
+    evaluator = next(metric for metric in metrics if metric.spec.name == "DINOv3")
+    target = np.array([[[[255, 0, 0]]], [[[0, 255, 0]]]], dtype=np.uint8)
+    candidate = np.array([[[[0, 255, 0]]], [[[0, 128, 0]]]], dtype=np.uint8)
+    result = evaluator.evaluate(MetricContext("study", "room", target_rgb=target, candidate_rgb=candidate))
+    assert model_ids == [cfg.metrics.checkpoints.dinov3]
+    assert result.status == "ok"
+    np.testing.assert_allclose(result.values, [0.0, 1.0])
+
+
 class _MockSceneHandle(SceneHandle):
     """Deterministic CPU mock scene rendering pose-dependent synthetic RGB & instance masks."""
 

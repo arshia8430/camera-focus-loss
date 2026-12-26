@@ -85,6 +85,34 @@ def _transformer_embedder(checkpoint, output):
     return encode
 
 
+def _timm_cls_embedder(checkpoint):
+    import timm
+    from PIL import Image
+
+    torch, device = _require_torch()
+    key = f"timm-cls::{checkpoint}::{device}"
+    if key not in _MODEL_CACHE:
+        model = timm.create_model(checkpoint, pretrained=True).eval()
+        preprocess = timm.data.create_transform(**timm.data.resolve_model_data_config(model), is_training=False)
+        _MODEL_CACHE[key] = preprocess, model
+    preprocess, model = _MODEL_CACHE[key]
+
+    @torch.inference_mode()
+    def encode(rgb):
+        _activate_model(model, device)
+        batches = []
+        for start in range(0, len(rgb), 16):
+            inputs = torch.stack([preprocess(Image.fromarray(image)) for image in rgb[start:start + 16]]).to(device)
+            tokens = model.forward_features(inputs)
+            if tokens.ndim != 3 or tokens.shape[1] == 0:
+                raise ValueError(f"{checkpoint} must return image token sequences with a CLS token")
+            features = tokens[:, 0].float()
+            batches.append(torch.nn.functional.normalize(features, dim=-1).cpu().numpy())
+        return np.concatenate(batches, axis=0)
+
+    return encode
+
+
 def _cached_embeddings(
     rgb: np.ndarray,
     cache: Optional[CacheManager],
@@ -260,11 +288,13 @@ class DINOv3Metric(_CosineEmbeddingMetric):
         required_inputs=("rgb",),
         supports_optimization=False,
         assumptions="Cosine similarity of L2-normalized DINOv3 global image embeddings.",
-        limitations="Requires `transformers` support and Hugging Face weight access for the configured DINOv3 checkpoint.",
+        limitations="Requires a compatible Transformers or timm backend and access to the configured weights.",
     )
     default_checkpoint = "facebook/dinov3-vitb16-pretrain-lvd1689m"
 
     def _load_embedder(self):
+        if self.checkpoint.startswith("hf-hub:"):
+            return _timm_cls_embedder(self.checkpoint), "ok"
         return _transformer_embedder(self.checkpoint, "cls"), "ok"
 
 

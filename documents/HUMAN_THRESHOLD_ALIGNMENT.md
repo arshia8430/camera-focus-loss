@@ -43,6 +43,21 @@ python -m scripts.run_human_alignment \
 
 `--max-acceptable-rating 1`, `2`, or `3` selects the exported decision profile. All three are still reported in `metric_thresholds.csv`. `participant_quality.csv`, `participant_agreement.csv`, `heldout_block_validation.csv`, `heldout_predictions.csv`, `thresholds_including_catch.csv`, and `alignment_side.png` provide the calibration evidence. A profile remains provisional until the configured number of participants complete matching trials.
 
+### Run the 24 metrics with the timm DINOv3 checkpoint
+
+Use the benchmark model dependencies plus `timm>=1.0.20` in the human-study environment. The optional preset selects the [timm ViT-B/16 checkpoint](https://huggingface.co/timm/vit_base_patch16_dinov3.lvd1689m). It uses the preprocessing published for that checkpoint and compares the first image token (CLS) by cosine similarity. Keep the preset with the results so the timm scores and their thresholds can be identified separately from the Meta Transformers checkpoint.
+
+```bash
+python -m scripts.run_human_alignment \
+  --ratings human_eye_test/*.csv \
+  --views results/eval_human_alignment_pilot/stimuli \
+  --config configs/human_alignment_timm.yaml \
+  --metrics all \
+  --out results/eval_human_alignment_timm
+```
+
+The saved stimulus files are reused when complete. This command scores all 200 trials without running the camera optimizer. The standard calibration excludes the ten unchanged control trials. Inspect `metric_scoring_status.csv` and confirm each requested metric has 200 finite values in `metric_scores.csv` before reporting full coverage. The inputs needed in the remote environment are the original HTML and rating CSVs, plus the stimulus directory if reusing the renders.
+
 ## Apply learned thresholds to saved benchmarks
 
 No additional GPU scene rendering is needed:

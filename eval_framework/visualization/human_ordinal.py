@@ -57,27 +57,43 @@ def _rank_plot(summary, out, mode):
     _save(fig, out / f'ordinal_ranking_{mode}.png')
 
 
-def _rank_heatmap(ranking, out, mode):
+def _rank_heatmap(ranking, out, mode, *, show_scores=False):
     import matplotlib.pyplot as plt
     columns = [f'rank_{statistic}' for statistic in RANK_STATISTICS]
     matrix = ranking[columns].to_numpy(dtype=float, na_value=np.nan)
     colors = plt.get_cmap('Blues_r').copy()
     colors.set_bad('#ededed')
-    fig, ax = plt.subplots(figsize=(8, max(4.5, .32 * len(ranking) + 2)), layout='constrained')
+    width = 11 if show_scores else 8
+    fig, ax = plt.subplots(figsize=(width, max(4.5, .32 * len(ranking) + 2)), layout='constrained')
     last_rank = max(2, len(ranking))
     image = ax.imshow(matrix, cmap=colors, vmin=1, vmax=last_rank, aspect='auto')
     for (row, column), rank in np.ndenumerate(matrix):
-        ax.text(column, row, f'{rank:.0f}' if np.isfinite(rank) else '—', ha='center', va='center',
-                fontsize=8, color='white' if rank <= 1 + .26 * (last_rank - 1) else '#182633')
+        label = '—'
+        if np.isfinite(rank):
+            label = f'{rank:.0f}'
+            if show_scores:
+                score = ranking[RANK_STATISTICS[column]].iat[row]
+                label = f'{score:.4f} ({rank:.0f})'
+        ax.text(column, row, label, ha='center', va='center', fontsize=9 if show_scores else 8,
+                fontweight='bold' if show_scores and rank == 1 else 'normal',
+                color='white' if rank <= 1 + .26 * (last_rank - 1) else '#182633')
     ax.set_xticks(np.arange(len(columns)), _RANK_LABELS)
     ax.tick_params(axis='x', labeltop=True, labelbottom=False, top=False, bottom=False)
     ax.set_yticks(np.arange(len(ranking)), ranking['metric'])
-    ax.set_title(f'Ranks by agreement statistic · {mode}\nRows ordered by pairwise concordance', pad=12)
+    if show_scores:
+        title = 'Agreement scores and ranks'
+        subtitle = f'Score (rank) · ROC AUC accepts grades 1–{ranking["max_acceptable_rating"].iloc[0]}'
+        filename = f'ordinal_score_rank_table_{mode}.png'
+    else:
+        title = 'Ranks by agreement statistic'
+        subtitle = 'Rows ordered by pairwise concordance'
+        filename = f'ordinal_rank_heatmap_{mode}.png'
+    ax.set_title(f'{title} · {mode}\n{subtitle}', pad=12)
     fig.colorbar(image, ax=ax, shrink=.65, label='Rank (1 is best)')
-    _save(fig, out / f'ordinal_rank_heatmap_{mode}.png')
+    _save(fig, out / filename)
 
 
-def _heatmap(matrix, counts, out, title, labels, name):
+def _heatmap(matrix, counts, out, title, labels, name, *, overall_column=False):
     import matplotlib.pyplot as plt
     from matplotlib.colors import TwoSlopeNorm
     fig, ax = plt.subplots(figsize=(max(7, 1.15 * len(labels) + 2), max(4.5, .34 * len(matrix) + 2)),
@@ -85,14 +101,18 @@ def _heatmap(matrix, counts, out, title, labels, name):
     colors = plt.get_cmap('RdBu').copy()
     colors.set_bad('#ededed')
     image = ax.imshow(matrix.to_numpy(), cmap=colors, norm=TwoSlopeNorm(vmin=0, vcenter=.5, vmax=1), aspect='auto')
+    decimals = 4 if overall_column else 3
     for row in range(len(matrix)):
         for col in range(len(labels)):
             value = matrix.iat[row, col]
-            annotation = f'{value:.3f}' if np.isfinite(value) else '—'
+            annotation = f'{value:.{decimals}f}' if np.isfinite(value) else '—'
             ax.text(col, row, annotation, ha='center', va='center', fontsize=8,
                     color='white' if np.isfinite(value) and (value >= .82 or value <= .18) else '#182633')
     ax.set_xticks(np.arange(len(labels)), [f'{label}\n{count:,} pairs' for label, count in zip(labels, counts)])
     ax.tick_params(axis='x', labeltop=True, labelbottom=False, top=False, bottom=False)
+    if overall_column:
+        ax.axvline(len(labels) - 1.5, color='white', linewidth=2)
+        ax.get_xticklabels()[-1].set_fontweight('bold')
     ax.set_yticks(np.arange(len(matrix)), matrix.index)
     ax.set_title(title, pad=12)
     fig.colorbar(image, ax=ax, shrink=.65, label='Concordance', ticks=[0, .25, .5, .75, 1])
@@ -192,15 +212,20 @@ def write_ordinal_report(out, tables, reliability, human_reference, *, bootstrap
             report.append(_df_to_markdown(ranks.astype(object).where(ranks.notna(), 'N/A'), max_rows=len(ranking)))
             _rank_plot(ranking, out, mode)
             _rank_heatmap(ranking, out, mode)
+            _rank_heatmap(ranking, out, mode, show_scores=True)
             report.append(f'![Agreement scores across five statistics](ordinal_ranking_{mode}.png)')
             report.append(f'![Ranks across five statistics](ordinal_rank_heatmap_{mode}.png)')
+            report.append(f'![Scores and ranks across five statistics](ordinal_score_rank_table_{mode}.png)')
             pairs = tables['ordinal_grade_pairs'].loc[tables['ordinal_grade_pairs']['mode'].eq(mode)]
             matrix = pairs.pivot(index='metric', columns=['grade_low', 'grade_high'],
                                  values='pairwise_concordance').reindex(index=order, columns=GRADE_PAIRS)
             counts = pairs.groupby(['grade_low', 'grade_high'])['n_pairs'].max().reindex(GRADE_PAIRS)
-            _heatmap(matrix, counts, out, f'Agreement for each pair of human grades · {mode}',
-                     [f'{low} vs {high}' for low, high in GRADE_PAIRS], f'ordinal_grade_pairs_{mode}.png')
-            report.append(f'![Agreement by grade pair](ordinal_grade_pairs_{mode}.png)')
+            matrix[('Overall', '')] = ranking.set_index('metric')['pairwise_concordance']
+            _heatmap(matrix, [*counts, ranking['n_comparable_pairs'].max()], out,
+                     f'Agreement by human grade pair and overall · {mode}',
+                     [*(f'{low} vs {high}' for low, high in GRADE_PAIRS), 'Overall'],
+                     f'ordinal_grade_pairs_{mode}.png', overall_column=True)
+            report.append(f'![Agreement by grade pair and overall](ordinal_grade_pairs_{mode}.png)')
             sensitivity = tables['ordinal_sensitivity'].loc[tables['ordinal_sensitivity']['mode'].eq(mode)]
             _sensitivity_plot(sensitivity, order, out, mode)
             report.append(f'![Sensitivity to controls and trial order](ordinal_sensitivity_{mode}.png)')

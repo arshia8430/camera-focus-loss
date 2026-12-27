@@ -19,7 +19,7 @@ from eval_framework.cache import CacheManager
 from eval_framework.config import EvalConfig, load_config
 from eval_framework.datasets.intergs import read_camera
 from eval_framework.evaluation.human_alignment import (agreement_and_quality, calibrate_metrics, load_study_ratings,
-                                                       write_threshold_profile)
+                                                       validate_profile_metrics, write_threshold_profile)
 from eval_framework.evaluation.view_reference import depth_view_reference
 from eval_framework.metrics import build_selected_metrics
 from eval_framework.metrics.base import MetricContext
@@ -125,6 +125,24 @@ def write_plots(out, quality, thresholds, cutoff):
         fig.tight_layout(); fig.savefig(out / f'alignment_{mode}.png', dpi=150); plt.close(fig)
 
 
+def load_extension_scores(path, fingerprint, trial_ids, cfg, metrics):
+    previous = pd.read_csv(path)
+    if 'study_fingerprint' not in previous or not previous.study_fingerprint.eq(fingerprint).all():
+        raise ValueError('Previous metric scores do not match the current human study')
+    if not previous.trial.is_unique or set(previous.trial) != set(trial_ids):
+        raise ValueError('Previous metric scores must contain one entry per study trial')
+    settings_path = path.parent / 'score_manifest.json'
+    if settings_path.is_file():
+        saved = json.loads(settings_path.read_text())
+        if saved.get('image_size', SIZE) != SIZE:
+            raise ValueError('Previous scores use a different evaluation image size')
+        # A recorded default checkpoint only matters if its scores are reused.
+        reused = {m.spec.name: {'direction': '>=' if m.spec.higher_is_better else '<='}
+                  for m in metrics if m.spec.name in previous and np.isfinite(previous[m.spec.name]).any()}
+        validate_profile_metrics({'metrics': reused, 'metric_settings': saved.get('metric_settings')}, cfg, metrics)
+    return previous.set_index('trial')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ratings', nargs='+', type=Path, required=True)
@@ -160,6 +178,13 @@ def main():
             parser.error('Saved score table does not match the current human study')
         directions = {**REFERENCE_DIRECTIONS, **known}
     else:
+        previous = None
+        if args.extend_scores:
+            try:
+                previous = load_extension_scores(args.extend_scores, fingerprint,
+                                                 [item['trial'] for item in metadata['trials']], cfg, selected)
+            except ValueError as exc:
+                parser.error(str(exc))
         if args.metrics == ['classical']:
             selected = [m for m in selected if m.spec.category != 'perceptual']
         elif args.metrics != ['all']:
@@ -170,22 +195,14 @@ def main():
             _study_metadata(args.html, views, render=True, workers=args.workers)
         scores, directions = score_stimuli(metadata, views, selected, args.out, pose_only=args.pose_only)
         scores['study_fingerprint'] = fingerprint
-        if args.extend_scores:
-            previous = pd.read_csv(args.extend_scores)
-            if 'study_fingerprint' not in previous or not previous.study_fingerprint.eq(fingerprint).all():
-                parser.error('Previous metric scores do not match the current human study')
-            previous_settings_path = args.extend_scores.parent / 'score_manifest.json'
-            if previous_settings_path.is_file():
-                saved_settings = json.loads(previous_settings_path.read_text()).get('metric_settings', {})
-                current_settings = cfg.to_dict()['metrics']
-                if any(saved_settings.get(key) != current_settings.get(key) for key in ('checkpoints', 'boundary_tolerance_px')):
-                    parser.error('Previous score settings differ; recompute metrics with one consistent configuration')
-            if set(previous.trial) != set(scores.trial):
-                parser.error('Previous metric scores and current trial IDs differ')
-            previous = previous.set_index('trial')
+        if previous is not None:
             newly_scored = scores.set_index('trial')
+            rescored = {metric.spec.name for metric in selected}
             for name in newly_scored:
-                previous[name] = newly_scored[name].combine_first(previous[name]) if name in previous else newly_scored[name]
+                if name not in previous:
+                    previous[name] = newly_scored[name]
+                elif name in rescored:
+                    previous[name] = newly_scored[name].combine_first(previous[name])
             scores = previous.reset_index()
             directions = {**REFERENCE_DIRECTIONS, **known}
     scores.to_csv(args.out / 'metric_scores.csv', index=False)

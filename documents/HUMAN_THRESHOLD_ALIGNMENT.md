@@ -45,18 +45,21 @@ python -m scripts.run_human_alignment \
 
 ### Run the 24 metrics with the timm DINOv3 checkpoint
 
+The dedicated [Kaggle notebook](../run_human_alignment_kaggle.ipynb) is the human-study entry point. Attach the prepared `human_alignment_input.zip` as a private input, enable a GPU and Internet, and point `GIT_REF` at the matching source revision. The bundle contains the study HTML, ratings, exact stimulus files, baseline score table, and its manifest. The notebook runs a pair-level DINOv3 check, records finite-score coverage across all 24 metrics, and archives the score table, calibration, plots, and logs.
+
 Use the benchmark model dependencies plus `timm>=1.0.20` in the human-study environment. The optional preset selects the [timm ViT-B/16 checkpoint](https://huggingface.co/timm/vit_base_patch16_dinov3.lvd1689m). It uses the preprocessing published for that checkpoint and compares the first image token (CLS) by cosine similarity. Keep the preset with the results so the timm scores and their thresholds can be identified separately from the Meta Transformers checkpoint.
 
 ```bash
 python -m scripts.run_human_alignment \
   --ratings human_eye_test/*.csv \
   --views results/eval_human_alignment_pilot/stimuli \
+  --extend-scores results/eval_human_alignment_calibrated/metric_scores.csv \
   --config configs/human_alignment_timm.yaml \
-  --metrics all \
+  --metrics LPIPS DINOv2 DINOv3 CLIP 'SigLIP 2' Clipstral 'Perception Encoder' \
   --out results/eval_human_alignment_timm
 ```
 
-The saved stimulus files are reused when complete. This command scores all 200 trials without running the camera optimizer. The standard calibration excludes the ten unchanged control trials. Inspect `metric_scoring_status.csv` and confirm each requested metric has 200 finite values in `metric_scores.csv` before reporting full coverage. The inputs needed in the remote environment are the original HTML and rating CSVs, plus the stimulus directory if reusing the renders.
+The saved stimulus files and 17 classical score columns are reused. The new inference covers 200 trials and the calibration excludes the ten unchanged control trials. Inspect `metric_scoring_status.csv` and confirm each requested metric has 200 finite values in `metric_scores.csv` before reporting full coverage. Reusing an existing finite DINOv3 column requires its encoder configuration to match.
 
 ## Apply learned thresholds to saved benchmarks
 

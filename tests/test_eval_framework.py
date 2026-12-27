@@ -78,6 +78,27 @@ def test_dinov3_timm_preset_scores_cls_cosine(monkeypatch):
     np.testing.assert_allclose(result.values, [0.0, 1.0])
 
 
+def test_human_score_extension_allows_new_dinov3_checkpoint(tmp_path):
+    from scripts.run_human_alignment import load_extension_scores
+
+    path = tmp_path / 'metric_scores.csv'
+    official = EvalConfig()
+    (tmp_path / 'score_manifest.json').write_text(json.dumps({
+        'image_size': 224, 'metric_settings': official.to_dict()['metrics'],
+    }))
+    cfg = load_config(Path(__file__).resolve().parents[1] / 'configs/human_alignment_timm.yaml')
+    metrics = build_selected_metrics(cfg)
+    scores = pd.DataFrame({'trial': [0, 1], 'MSE': [0.2, 0.1], 'study_fingerprint': 'study'})
+    scores.to_csv(path, index=False)
+    previous = load_extension_scores(path, 'study', [0, 1], cfg, metrics)
+    assert previous.MSE.tolist() == [0.2, 0.1]
+
+    scores['DINOv3'] = [0.6, 0.7]
+    scores.to_csv(path, index=False)
+    with pytest.raises(ValueError, match='checkpoint settings differ for DINOv3'):
+        load_extension_scores(path, 'study', [0, 1], cfg, metrics)
+
+
 class _MockSceneHandle(SceneHandle):
     """Deterministic CPU mock scene rendering pose-dependent synthetic RGB & instance masks."""
 

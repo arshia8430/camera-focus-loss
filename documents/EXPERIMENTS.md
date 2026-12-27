@@ -2,6 +2,20 @@
 
 The repository measures two kinds of performance. The ranking experiments ask whether smaller geometry loss usually corresponds to greater similarity between rendered views. The optimization experiments ask how well a loss guides a perturbed camera to a known target, and how the recovered view changes along the way. A loss can do well on one measure and poorly on the other. [Focus geometry method](METHOD.md)
 
+## Compare saved optimization outputs
+
+The CPU analysis reads one saved `optimization_trajectory.csv` per dataset. It uses the same scene, start, target ID and checkpoints across the selected methods. The final table uses shared finite cases per evaluator. Learning curves keep that evaluator's cases fixed across all checkpoints. Pose errors and recovery are reported alongside LPIPS, DINOv2 and the other recorded evaluators. Unavailable scores have zero coverage. The analysis produces per-case scores, scene-weighted summaries, paired differences, threshold sensitivity and examples where evaluators disagree. If every optimizer step is archived, it also compares first and stable pose convergence. [Ordinal metric selection](HUMAN_METRIC_AGREEMENT_FA.md)
+
+```bash
+python3 -m scripts.analyze_saved_optimization \
+  --trajectory results/kaggle_20261220-084317/synth/optimization_trajectory.csv \
+               results/kaggle_20261220-084317/hssd/optimization_trajectory.csv \
+               results/latest-numerical/intergs/optimization_trajectory.csv \
+  --out results/eval_saved_optimization_replay
+```
+
+The default comparison includes Hard, Soft, SoftGrid, P-MSE, SE3-geo and MSE whenever they were recorded. Use `--methods all` for all archived objectives, including objectives that also appear as evaluators. Keep that overlap in mind when interpreting a metric as an independent judge. This analysis uses numerical output. Scoring previously unavailable image metrics or viewing actual renderings requires the archived views or another rendering pass.
+
 ## Code and data flow
 
 | File | Role |

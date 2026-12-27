@@ -9,7 +9,7 @@ from eval_framework.evaluation.human_alignment import (
     DELTA_COLUMNS, aggregate_votes, agreement_and_quality, apply_threshold_profile,
     calibrate_metrics, fit_threshold, load_study_ratings, load_threshold_profile, write_threshold_profile,
 )
-from eval_framework.evaluation.human_ordinal import analyze_ordinal_alignment, human_ordinal_reliability
+from eval_framework.evaluation.human_ordinal import analyze_ordinal_alignment, human_ordinal_reliability, rank_ordinal_metrics
 
 
 def test_threshold_directions_and_soft_votes():
@@ -90,6 +90,8 @@ def test_ordinal_agreement_ties_directions_and_paired_bootstrap():
     assert summary.loc['distance', 'kendall_tau_b'] == pytest.approx(6 / 9)
     assert summary.loc['constant', 'pairwise_concordance'] == .5
     assert np.isnan(summary.loc['constant', 'kendall_tau_b'])
+    assert summary.loc['constant', 'acceptability_auc'] == .5
+    assert summary.loc['distance', 'acceptability_auc'] == pytest.approx(.75)
     fixed = result['ordinal_contrasts'].query("metric_a == 'distance' and metric_b == 'similarity'").iloc[0]
     assert fixed['delta'] == fixed['ci_low'] == fixed['ci_high'] == 0
     assert fixed['n_bootstrap_valid'] > 0
@@ -97,8 +99,28 @@ def test_ordinal_agreement_ties_directions_and_paired_bootstrap():
     assert not coverage.loc['missing', 'eligible']
     pairs = result['ordinal_grade_pairs'].set_index(['metric', 'grade_low', 'grade_high'])
     assert pairs.loc[('distance', 2, 4), 'pairwise_concordance'] == .5
+    assert pairs.loc[('distance', 2, 4), 'rank_within_grade_pair'] == 1
     assert pairs.loc[('distance', 2, 3), 'pairwise_concordance'] == 0
     assert pairs.loc['distance', 'n_pairs'].sum() == 9
+
+
+def test_five_metric_rankings_share_ties_and_use_selected_auc_boundary():
+    ratings = _ordinal_ratings([1, 1, 2, 3, 4])
+    distance = np.array([.10, .20, .40, .30, .40])
+    scores = pd.DataFrame({'trial': range(len(distance)), 'distance': distance, 'similarity': -distance,
+                           'constant': 1.})
+    result = analyze_ordinal_alignment(ratings, scores, {'distance': False, 'similarity': True, 'constant': True},
+                                       bootstrap_reps=0, max_acceptable_rating=1)
+    ranked = rank_ordinal_metrics(result['ordinal_summary']).set_index('metric')
+    assert ranked['rank_pairwise_concordance'].to_dict() == {'distance': 1, 'similarity': 1, 'constant': 3}
+    assert ranked.loc['distance', 'acceptability_auc'] == 1
+    assert ranked.loc['distance', 'rank_acceptability_auc'] == 1
+    assert ranked.loc['constant', 'rank_acceptability_auc'] == 3
+    assert pd.isna(ranked.loc['constant', 'rank_kendall_tau_b'])
+    assert ranked['max_acceptable_rating'].eq(1).all()
+
+    unavailable = analyze_ordinal_alignment(ratings, scores, {'missing': False}, bootstrap_reps=0)
+    assert rank_ordinal_metrics(unavailable['ordinal_summary']).empty
 
 
 def test_ordinal_shared_trials_equal_voter_weights_and_catch_sensitivity():

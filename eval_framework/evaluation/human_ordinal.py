@@ -10,13 +10,15 @@ from scipy.stats import kendalltau, spearmanr
 
 GRADE_PAIRS = tuple(combinations(range(1, 5), 2))
 STATISTICS = ('pairwise_concordance', 'kendall_tau_b', 'spearman_rho', 'ordinal_c_index')
+RANK_STATISTICS = ('pairwise_concordance', 'kendall_tau_b', 'ordinal_c_index', 'spearman_rho', 'acceptability_auc')
 _STUDY_COLUMNS = ['trial', 'participant_id', 'presentation_mode', 'block', 'level', 'rating', 'catch_trial']
 _OUTPUT_COLUMNS = {
-    'ordinal_summary': ['mode', 'scope', 'metric', *STATISTICS, 'ci_low', 'ci_high', 'n_bootstrap_valid',
-                        'n_participants', 'n_ranked_participants', 'n_orc_participants', 'n_common_trials',
-                        'n_comparable_pairs', 'incomplete_panel'],
+    'ordinal_summary': ['mode', 'scope', 'metric', *STATISTICS, 'acceptability_auc', 'max_acceptable_rating',
+                        'ci_low', 'ci_high', 'n_bootstrap_valid', 'n_participants', 'n_ranked_participants',
+                        'n_orc_participants', 'n_auc_participants', 'n_common_trials', 'n_comparable_pairs',
+                        'incomplete_panel'],
     'ordinal_by_participant': ['mode', 'metric', 'participant_id', 'n_trials', 'n_comparable_pairs', 'n_concordant',
-                               'n_discordant', 'n_metric_ties', *STATISTICS],
+                               'n_discordant', 'n_metric_ties', *STATISTICS, 'acceptability_auc'],
     'ordinal_grade_pairs': ['mode', 'metric', 'grade_low', 'grade_high', 'n_pairs', 'n_participants',
                              'pairwise_concordance'],
     'ordinal_coverage': ['mode', 'metric', 'n_requested_trials', 'n_finite_trials', 'n_common_trials', 'eligible'],
@@ -66,12 +68,14 @@ def _case_table(ratings, scores, names):
 
 
 def analyze_ordinal_alignment(ratings, scores, directions, *, include_catch=False, expected_participants=4,
-                              bootstrap_reps=1000, seed=0):
+                              bootstrap_reps=1000, seed=0, max_acceptable_rating=2):
     """Compare metrics on common scored trials, with equal weight per participant.
 
     All bootstrap estimates in a presentation mode share the same trial draws,
     stratified by block. The participant panel and the scene are held fixed.
     """
+    if max_acceptable_rating not in {1, 2, 3}:
+        raise ValueError('max_acceptable_rating must be 1, 2, or 3')
     rng = np.random.default_rng(seed)
     score_names = [name for name in directions if name in scores]
     primary_scope = 'including_controls' if include_catch else 'perturbed_only'
@@ -106,6 +110,9 @@ def analyze_ordinal_alignment(ratings, scores, directions, *, include_catch=Fals
             distances = person_ratings[names].to_numpy(dtype=float) * direction
             left, right, agreement = _comparable_pairs(grade, distances)
             concordance = _concordance(agreement)
+            # ROC AUC is concordance restricted to pairs that cross the human acceptance boundary.
+            crosses_cutoff = (grade[left] <= max_acceptable_rating) != (grade[right] <= max_acceptable_rating)
+            auc = _concordance(agreement[crosses_cutoff])
             if len(left) and bootstrap_reps:
                 boot.append(_bootstrap_concordance(weights[:, trial_index.get_indexer(person_ratings['trial'])],
                                                     left, right, agreement))
@@ -130,6 +137,7 @@ def analyze_ordinal_alignment(ratings, scores, directions, *, include_catch=Fals
                     'kendall_tau_b': kendalltau(grade, distance, variant='b').statistic if rankable else np.nan,
                     'spearman_rho': spearmanr(grade, distance).statistic if rankable else np.nan,
                     'ordinal_c_index': np.mean(np.asarray(pair_values)[:, j]),
+                    'acceptability_auc': auc[j],
                 })
 
         details.extend(rater_results)
@@ -137,12 +145,14 @@ def analyze_ordinal_alignment(ratings, scores, directions, *, include_catch=Fals
         mean_boot = np.mean(boot, axis=0) if boot else np.full((bootstrap_reps, len(names)), np.nan)
         for j, name in enumerate(names):
             frame = mode_details.get_group(name)
-            means = frame[list(STATISTICS)].mean()
+            means = frame[list(RANK_STATISTICS)].mean()
             low, high, n_boot = _interval(mean_boot[:, j])
             summary.append({'mode': mode, 'scope': primary_scope, 'metric': name, **means.to_dict(),
+                            'max_acceptable_rating': max_acceptable_rating,
                             'ci_low': low, 'ci_high': high, 'n_bootstrap_valid': n_boot,
                             'n_participants': panel, 'n_ranked_participants': frame[STATISTICS[0]].count(),
-                            'n_orc_participants': frame[STATISTICS[3]].count(), 'n_common_trials': len(common),
+                            'n_orc_participants': frame[STATISTICS[3]].count(),
+                            'n_auc_participants': frame['acceptability_auc'].count(), 'n_common_trials': len(common),
                             'n_comparable_pairs': frame['n_comparable_pairs'].sum(),
                             'incomplete_panel': (panel < expected_participants or len(common) < len(cases)
                                                  or frame[STATISTICS[0]].count() < panel
@@ -163,7 +173,19 @@ def analyze_ordinal_alignment(ratings, scores, directions, *, include_catch=Fals
 
     tables = {'ordinal_summary': summary, 'ordinal_by_participant': details, 'ordinal_grade_pairs': grade_pairs,
               'ordinal_coverage': coverage, 'ordinal_sensitivity': sensitivity, 'ordinal_contrasts': contrasts}
-    return {name: pd.DataFrame(rows, columns=_OUTPUT_COLUMNS[name]) for name, rows in tables.items()}
+    tables = {name: pd.DataFrame(rows, columns=_OUTPUT_COLUMNS[name]) for name, rows in tables.items()}
+    pairs = tables['ordinal_grade_pairs']
+    pairs['rank_within_grade_pair'] = pairs.groupby(['mode', 'grade_low', 'grade_high'])[
+        'pairwise_concordance'].rank(ascending=False, method='min').astype('Int64')
+    return tables
+
+
+def rank_ordinal_metrics(summary):
+    """Rank each statistic independently within a presentation mode."""
+    ranked = summary.copy()
+    for statistic in RANK_STATISTICS:
+        ranked[f'rank_{statistic}'] = ranked.groupby('mode')[statistic].rank(ascending=False, method='min').astype('Int64')
+    return ranked.sort_values(['mode', 'rank_pairwise_concordance', 'metric'], ignore_index=True)
 
 
 def _sensitivity(ratings, scores, mode, names, direction):

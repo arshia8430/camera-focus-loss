@@ -265,6 +265,7 @@ def main():
     ordinal = analyze_ordinal_alignment(
         ratings, scores, known, include_catch=args.include_catch, expected_participants=args.expected_participants,
         bootstrap_reps=args.ordinal_bootstrap_reps, seed=args.ordinal_seed,
+        max_acceptable_rating=args.max_acceptable_rating,
     )
     reliability, human_reference = human_ordinal_reliability(ratings, include_catch=args.include_catch)
     _, ordinal_rater_agreement = agreement_and_quality(ratings, args.max_acceptable_rating,

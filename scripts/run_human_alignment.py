@@ -47,9 +47,17 @@ def _camera_batch(records, image_size):
     return {key: np.stack([cam[key] for cam in cams]) for key in ('K', 'R', 't')}
 
 
+def _load_rgb(views, name):
+    original = views / f'{name}.ppm'
+    path = original if original.is_file() else views / f'{name}.png'
+    with Image.open(path) as source:
+        if path.suffix == '.png' and source.size != (SIZE, SIZE):
+            raise ValueError(f'{path} must contain the prepared {SIZE}×{SIZE} RGB pixels')
+        return np.asarray(source.convert('RGB').resize((SIZE, SIZE), Image.Resampling.BILINEAR))
+
+
 def _load_view(views, name):
-    with Image.open(views / f'{name}.ppm') as source:
-        rgb = np.asarray(source.convert('RGB').resize((SIZE, SIZE), Image.Resampling.BILINEAR))
+    rgb = _load_rgb(views, name)
     depth = np.fromfile(views / f'{name}.depth.f32', dtype='<f4').reshape(SIZE, SIZE)
     mask = np.fromfile(views / f'{name}.mask.i32', dtype='<i4').reshape(SIZE, SIZE)
     return rgb, depth, mask
@@ -65,11 +73,13 @@ def _reference_points(camera, depth):
     return ((rays * depth[y[pick], x[pick], None]) @ camera['R'][0].T + camera['t'][0]).astype(np.float32)
 
 
-def score_stimuli(metadata, views, metrics, out, *, pose_only=False, batch_size=12):
+def score_stimuli(metadata, views, metrics, out, *, pose_only=False, rgb_only=False, batch_size=12):
     """Use the original human stimuli and the existing framework metric formulas."""
     reference = _camera_batch([metadata['reference']], metadata['image_size'])
     base_rgb = base_depth = base_masks = points = None
-    if not pose_only:
+    if rgb_only:
+        base_rgb = _load_rgb(views, 'reference')
+    elif not pose_only:
         base_rgb, base_depth, base_masks = _load_view(views, 'reference')
         points = _reference_points(reference, base_depth)
     else:
@@ -87,7 +97,11 @@ def score_stimuli(metadata, views, metrics, out, *, pose_only=False, batch_size=
         cand = _camera_batch([item['camera'] for item in block], metadata['image_size'])
         target = {key: np.repeat(value, n, axis=0) for key, value in reference.items()}
         frame = pd.DataFrame({'trial': [item['trial'] for item in block], **compute_pose_errors_np(cand, target)})
-        if not pose_only:
+        if rgb_only:
+            cand_rgb = np.stack([_load_rgb(views, f"trial_{item['trial']:03d}") for item in block])
+            target_rgb = np.repeat(base_rgb[None], n, axis=0)
+            cand_masks = target_masks = None
+        elif not pose_only:
             entries = [_load_view(views, f"trial_{item['trial']:03d}") for item in block]
             cand_rgb, cand_depth, cand_masks = (np.stack(items) for items in zip(*entries))
             target_rgb, target_depth, target_masks = (np.repeat(item[None], n, axis=0) for item in (base_rgb, base_depth, base_masks))
@@ -154,12 +168,16 @@ def main():
     score_options.add_argument('--extend-scores', type=Path, help='Add newly evaluated metrics to previous scores for the same study')
     parser.add_argument('--config', type=Path, default=None)
     parser.add_argument('--metrics', nargs='+', default=['classical'], help='classical, all, or specific registered metric names')
-    parser.add_argument('--pose-only', action='store_true', help='Fast pose-only analysis without rendering RGB or geometry')
+    input_options = parser.add_mutually_exclusive_group()
+    input_options.add_argument('--pose-only', action='store_true', help='Fast pose-only analysis without rendering RGB or geometry')
+    input_options.add_argument('--rgb-only', action='store_true', help='Extend saved scores using prepared RGB images only')
     parser.add_argument('--max-acceptable-rating', type=int, choices=[1, 2, 3], default=2)
     parser.add_argument('--expected-participants', type=int, default=4)
     parser.add_argument('--include-catch', action='store_true')
     parser.add_argument('--workers', type=int, default=4)
     args = parser.parse_args()
+    if args.rgb_only and (not args.views or not args.extend_scores):
+        parser.error('--rgb-only requires --views and --extend-scores')
     if args.out.exists():
         parser.error('Choose a fresh --out directory')
     args.out.mkdir(parents=True)
@@ -191,9 +209,11 @@ def main():
             if unknown := set(args.metrics) - set(known):
                 parser.error(f'Unknown or unselected metrics: {sorted(unknown)}')
             selected = [m for m in selected if m.spec.name in args.metrics]
-        if not args.pose_only:
+        if args.rgb_only and (not selected or any(m.spec.required_inputs != ('rgb',) for m in selected)):
+            parser.error('--rgb-only requires selecting RGB-only metrics')
+        if not args.pose_only and not args.rgb_only:
             _study_metadata(args.html, views, render=True, workers=args.workers)
-        scores, directions = score_stimuli(metadata, views, selected, args.out, pose_only=args.pose_only)
+        scores, directions = score_stimuli(metadata, views, selected, args.out, pose_only=args.pose_only, rgb_only=args.rgb_only)
         scores['study_fingerprint'] = fingerprint
         if previous is not None:
             newly_scored = scores.set_index('trial')

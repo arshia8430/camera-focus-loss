@@ -10,6 +10,7 @@ import hashlib
 import json
 from pathlib import Path
 import subprocess
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -20,10 +21,12 @@ from eval_framework.config import EvalConfig, load_config
 from eval_framework.datasets.intergs import read_camera
 from eval_framework.evaluation.human_alignment import (agreement_and_quality, calibrate_metrics, load_study_ratings,
                                                        validate_profile_metrics, write_threshold_profile)
+from eval_framework.evaluation.human_ordinal import analyze_ordinal_alignment, human_ordinal_reliability
 from eval_framework.evaluation.view_reference import depth_view_reference
 from eval_framework.metrics import build_selected_metrics
 from eval_framework.metrics.base import MetricContext
 from eval_framework.reporting.report import _df_to_markdown
+from eval_framework.visualization.human_ordinal import write_ordinal_report
 from experiments.perturbations import compute_pose_errors_np
 from experiments.protocols import evaluate_metric_suite
 
@@ -157,6 +160,19 @@ def load_extension_scores(path, fingerprint, trial_ids, cfg, metrics):
     return previous.set_index('trial')
 
 
+def load_saved_scores(path):
+    """Read score data and provenance from a Kaggle result archive or a local CSV."""
+    if path.suffix.lower() == '.zip':
+        with ZipFile(path) as archive:
+            scores = pd.read_csv(archive.open('results/metric_scores.csv'))
+            manifest = json.loads(archive.read('results/score_manifest.json'))
+    else:
+        scores = pd.read_csv(path)
+        settings_path = path.parent / 'score_manifest.json'
+        manifest = json.loads(settings_path.read_text()) if settings_path.is_file() else {}
+    return scores, manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ratings', nargs='+', type=Path, required=True)
@@ -164,7 +180,7 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--views', type=Path, help='Reuse the exported stimulus files in this directory')
     score_options = parser.add_mutually_exclusive_group()
-    score_options.add_argument('--scores', type=Path, help='Reuse a previous metric_scores.csv with the same study fingerprint')
+    score_options.add_argument('--scores', type=Path, help='Reuse metric_scores.csv or a Kaggle human-alignment ZIP')
     score_options.add_argument('--extend-scores', type=Path, help='Add newly evaluated metrics to previous scores for the same study')
     parser.add_argument('--config', type=Path, default=None)
     parser.add_argument('--metrics', nargs='+', default=['classical'], help='classical, all, or specific registered metric names')
@@ -174,10 +190,16 @@ def main():
     parser.add_argument('--max-acceptable-rating', type=int, choices=[1, 2, 3], default=2)
     parser.add_argument('--expected-participants', type=int, default=4)
     parser.add_argument('--include-catch', action='store_true')
+    parser.add_argument('--ordinal-bootstrap-reps', type=int, default=1000,
+                        help='Paired, within-block trial bootstrap draws for ordinal agreement (0 disables intervals)')
+    parser.add_argument('--ordinal-seed', type=int, default=0)
+    parser.add_argument('--ordinal-reference', default='DINOv2', help='Reference metric for the paired-difference plot')
     parser.add_argument('--workers', type=int, default=4)
     args = parser.parse_args()
     if args.rgb_only and (not args.views or not args.extend_scores):
         parser.error('--rgb-only requires --views and --extend-scores')
+    if args.ordinal_bootstrap_reps < 0 or args.ordinal_seed < 0 or args.expected_participants < 1:
+        parser.error('Use nonnegative ordinal bootstrap draws and seed, and at least one expected participant')
     if args.out.exists():
         parser.error('Choose a fresh --out directory')
     args.out.mkdir(parents=True)
@@ -190,10 +212,17 @@ def main():
     cfg.image_size = SIZE
     selected = build_selected_metrics(cfg)
     known = {m.spec.name: m.spec.higher_is_better for m in selected}
+    saved = {}
     if args.scores:
-        scores = pd.read_csv(args.scores)
+        scores, saved = load_saved_scores(args.scores)
         if 'study_fingerprint' not in scores or not scores.study_fingerprint.eq(fingerprint).all():
             parser.error('Saved score table does not match the current human study')
+        if saved.get('study_fingerprint', fingerprint) != fingerprint:
+            parser.error('Saved score manifest does not match the current human study')
+        if not scores['trial'].is_unique or not scores['trial'].isin([trial['trial'] for trial in metadata['trials']]).all():
+            parser.error('Saved score table must contain unique trial IDs from the current study')
+        if saved.get('image_size', SIZE) != SIZE:
+            parser.error('Saved scores use a different evaluation image size')
         directions = {**REFERENCE_DIRECTIONS, **known}
     else:
         previous = None
@@ -226,16 +255,23 @@ def main():
             scores = previous.reset_index()
             directions = {**REFERENCE_DIRECTIONS, **known}
     scores.to_csv(args.out / 'metric_scores.csv', index=False)
-    metric_settings = cfg.to_dict()["metrics"]
-    if args.scores and (args.scores.parent / "score_manifest.json").is_file():
-        saved = json.loads((args.scores.parent / "score_manifest.json").read_text())
-        metric_settings = saved.get("metric_settings", metric_settings)
+    metric_settings = saved.get("metric_settings", cfg.to_dict()["metrics"])
     (args.out / "score_manifest.json").write_text(json.dumps({"study_fingerprint": fingerprint, "image_size": SIZE,
         "metric_settings": metric_settings, "mask_policy": metadata["mask_policy"],
         "geometry_point_policy": "512 back-projected reference-view surface samples"}, indent=2) + "\n")
     quality, agreement = agreement_and_quality(ratings, args.max_acceptable_rating)
     quality.to_csv(args.out / 'participant_quality.csv', index=False)
     agreement.to_csv(args.out / 'participant_agreement.csv', index=False)
+    ordinal = analyze_ordinal_alignment(
+        ratings, scores, known, include_catch=args.include_catch, expected_participants=args.expected_participants,
+        bootstrap_reps=args.ordinal_bootstrap_reps, seed=args.ordinal_seed,
+    )
+    reliability, human_reference = human_ordinal_reliability(ratings, include_catch=args.include_catch)
+    _, ordinal_rater_agreement = agreement_and_quality(ratings, args.max_acceptable_rating,
+                                                      include_catch=args.include_catch)
+    ordinal_rater_agreement.to_csv(args.out / 'ordinal_human_pairwise_kappa.csv', index=False)
+    write_ordinal_report(args.out, ordinal, reliability, human_reference, bootstrap_reps=args.ordinal_bootstrap_reps,
+                         seed=args.ordinal_seed, reference=args.ordinal_reference, expected_participants=args.expected_participants)
     thresholds, folds, predictions = calibrate_metrics(ratings, scores, directions, args.max_acceptable_rating,
                                                         expected_participants=args.expected_participants, include_catch=args.include_catch)
     thresholds.to_csv(args.out / 'metric_thresholds.csv', index=False)
@@ -256,6 +292,7 @@ def main():
     primary = thresholds[thresholds.max_rating == args.max_acceptable_rating].sort_values('cv_balanced_accuracy', ascending=False)
     summary = primary[['mode', 'metric', 'direction', 'threshold', 'acceptability_auc', 'cv_balanced_accuracy', 'n_participants', 'n_trials']]
     (args.out / 'report.md').write_text('# Human-view threshold alignment\n\n'
+        '[Ordinal agreement with human grades](ordinal_report.md)\n\n'
         f'Ratings 1–{args.max_acceptable_rating} define an acceptable change.\n\n'
         f'Ratings: {len(ratings)}; participants: {ratings.participant_id.nunique()}; catch trials excluded from fit: {not args.include_catch}.\n\n'
         'Cutoffs are fitted on training blocks and evaluated on held-out blocks. Participant-wise validation is added when multiple ratings are available. Region scores use stable primitive IDs, and this single scene requires independent validation before transfer.\n\n'

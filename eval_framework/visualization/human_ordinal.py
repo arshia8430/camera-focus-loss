@@ -1,0 +1,181 @@
+"""Publish figures and tables for human-view ranking agreement."""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from eval_framework.evaluation.human_ordinal import GRADE_PAIRS
+from eval_framework.reporting.report import _df_to_markdown
+
+
+_BLUE = '#17708a'
+_ORANGE = '#c3632e'
+_GREY = '#677483'
+
+
+def _save(fig, path):
+    import matplotlib.pyplot as plt
+    fig.savefig(path, dpi=180, facecolor='white')
+    plt.close(fig)
+
+
+def _axis(ax, values, chance=.5):
+    floor = -.1 if chance == 0 else .45
+    if len(values):
+        floor = min(floor, max(-1 if chance == 0 else 0, np.min(values) - .04))
+    ax.set_xlim(floor, 1.02)
+    ax.axvline(chance, color=_GREY, linestyle=':', linewidth=1)
+    ax.grid(axis='x', alpha=.2)
+    ax.set_axisbelow(True)
+
+
+def _rank_plot(summary, out, mode):
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(1, 3, sharey=True, figsize=(12, max(4.5, .32 * len(summary) + 2)),
+                             layout='constrained', width_ratios=(1.35, 1, 1))
+    rows = np.arange(len(summary))
+    for ax, column, label, chance in zip(
+        axes, ('pairwise_concordance', 'kendall_tau_b', 'spearman_rho'),
+        ('Pairwise concordance', 'Kendall τ-b', 'Spearman ρ'), (.5, 0, 0),
+    ):
+        ax.scatter(summary[column], rows, color=_BLUE, s=22, zorder=3)
+        values = summary[column].dropna().to_numpy()
+        if column == 'pairwise_concordance':
+            finite = summary['ci_low'].notna()
+            ax.hlines(rows[finite], summary.loc[finite, 'ci_low'], summary.loc[finite, 'ci_high'], color=_ORANGE, lw=2)
+            values = np.r_[values, summary['ci_low'].dropna().to_numpy()]
+        _axis(ax, values, chance)
+        ax.set_xlabel(label)
+    axes[0].set_yticks(rows, summary['metric'])
+    axes[0].invert_yaxis()
+    scope = summary['scope'].iloc[0].replace('_', ' ')
+    n_raters = summary.n_participants.iloc[0]
+    rater_label = 'rater' if n_raters == 1 else 'raters'
+    intervals = '\nPointwise 95% intervals from trial resampling' if summary['ci_low'].notna().any() else ''
+    fig.suptitle(f'Agreement with human grades · {mode}\n'
+                 f'{summary.n_common_trials.iloc[0]} shared trials · {n_raters} {rater_label} · {scope}{intervals}')
+    _save(fig, out / f'ordinal_ranking_{mode}.png')
+
+
+def _heatmap(matrix, counts, out, title, labels, name):
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import TwoSlopeNorm
+    fig, ax = plt.subplots(figsize=(max(7, 1.15 * len(labels) + 2), max(4.5, .34 * len(matrix) + 2)),
+                           layout='constrained')
+    colors = plt.get_cmap('RdBu').copy()
+    colors.set_bad('#ededed')
+    image = ax.imshow(matrix.to_numpy(), cmap=colors, norm=TwoSlopeNorm(vmin=0, vcenter=.5, vmax=1), aspect='auto')
+    for row in range(len(matrix)):
+        for col in range(len(labels)):
+            value = matrix.iat[row, col]
+            annotation = f'{value:.3f}' if np.isfinite(value) else '—'
+            ax.text(col, row, annotation, ha='center', va='center', fontsize=8,
+                    color='white' if np.isfinite(value) and (value >= .82 or value <= .18) else '#182633')
+    ax.set_xticks(np.arange(len(labels)), [f'{label}\n{count:,} pairs' for label, count in zip(labels, counts)])
+    ax.tick_params(axis='x', labeltop=True, labelbottom=False, top=False, bottom=False)
+    ax.set_yticks(np.arange(len(matrix)), matrix.index)
+    ax.set_title(title, pad=12)
+    fig.colorbar(image, ax=ax, shrink=.65, label='Concordance', ticks=[0, .25, .5, .75, 1])
+    _save(fig, out / name)
+
+
+def _sensitivity_plot(sensitivity, order, out, mode):
+    import matplotlib.pyplot as plt
+    columns = ('perturbed_only', 'including_controls', 'within_block', 'same_nominal_level')
+    labels = ('Perturbed\nviews', 'Including\ncontrols', 'Within\nblock', 'Same nominal\nlevel')
+    matrix = sensitivity.pivot(index='metric', columns='scope', values='pairwise_concordance').reindex(
+        index=order, columns=columns)
+    counts = sensitivity.groupby('scope')['n_comparable_pairs'].max().reindex(columns, fill_value=0)
+    _heatmap(matrix, counts, out, f'Agreement under alternative trial and pair selections · {mode}', labels,
+             f'ordinal_sensitivity_{mode}.png')
+
+
+def _contrast_plot(contrasts, reference, out, mode):
+    import matplotlib.pyplot as plt
+    a = contrasts.loc[contrasts['metric_b'].eq(reference)].rename(columns={'metric_a': 'metric'})
+    b = contrasts.loc[contrasts['metric_a'].eq(reference)].rename(columns={'metric_b': 'metric'})
+    b = b.assign(delta=-b['delta'], ci_low=-b['ci_high'], ci_high=-b['ci_low'])
+    frame = pd.concat([a, b]).dropna(subset=['delta']).sort_values('delta')
+    if frame.empty:
+        return False
+    fig, ax = plt.subplots(figsize=(8, max(4, .30 * len(frame) + 2)), layout='constrained')
+    rows = np.arange(len(frame))
+    has_interval = frame['ci_low'].notna()
+    ax.hlines(rows[has_interval], frame.loc[has_interval, 'ci_low'], frame.loc[has_interval, 'ci_high'],
+              color=_ORANGE, lw=2)
+    ax.scatter(frame['delta'], rows, color=_BLUE, s=24, zorder=3)
+    ax.axvline(0, color=_GREY, linestyle=':')
+    ax.set_yticks(rows, frame['metric'])
+    ax.set_xlabel(f'Difference in concordance (metric minus {reference})')
+    intervals = '\nPointwise 95% trial-bootstrap intervals' if has_interval.any() else ''
+    ax.set_title(f'Paired metric comparisons · {mode}{intervals}')
+    ax.grid(axis='x', alpha=.2)
+    _save(fig, out / f'ordinal_contrasts_{mode}.png')
+    return True
+
+
+def _participant_plot(details, order, out, mode):
+    participants = sorted(details['participant_id'].unique())
+    if len(participants) < 2:
+        return False
+    matrix = details.pivot(index='metric', columns='participant_id', values='pairwise_concordance').reindex(
+        index=order, columns=participants)
+    counts = details.groupby('participant_id')['n_comparable_pairs'].max().reindex(participants)
+    labels = [str(i) for i in range(1, len(participants) + 1)]
+    _heatmap(matrix, counts, out, f'Pairwise concordance by participant · {mode}\n'
+             'Participant columns follow the ID order in ordinal_by_participant.csv', labels,
+             f'ordinal_participants_{mode}.png')
+    return True
+
+
+def write_ordinal_report(out, tables, reliability, human_reference, *, bootstrap_reps, seed, reference, expected_participants):
+    for name, table in {**tables, 'ordinal_human_reliability': reliability,
+                        'ordinal_human_reference': human_reference}.items():
+        table.to_csv(out / f'{name}.csv', index=False)
+    summary = tables['ordinal_summary']
+    report = [
+        '# Ordinal agreement with human camera-view ratings',
+        'The primary score is pairwise concordance among trials with different grades from the same participant. '
+        'Metric ties receive half credit. Participant summaries are averaged with equal weights. '
+        'All compared metrics use the same available trials within each presentation mode.',
+        f'The expected panel has {expected_participants} raters. This study uses one scene and one reference view. '
+        f'The {bootstrap_reps:,} bootstrap draws (seed {seed}) resample shared trials within blocks. '
+        'Intervals are pointwise and conditional on the observed study and raters.',
+        '[Metric coverage](ordinal_coverage.csv) · [Per-participant results](ordinal_by_participant.csv) · '
+        '[All paired differences](ordinal_contrasts.csv) · [Human-only reliability](ordinal_human_reliability.csv) · '
+        '[Weighted agreement between raters](ordinal_human_pairwise_kappa.csv) · '
+        '[Agreement with the other raters](ordinal_human_reference.csv) · [Acceptance analysis](report.md)',
+    ]
+    if summary.empty:
+        report.append('No shared scored trials are available for ordinal comparison.')
+    else:
+        for mode, group in summary.groupby('mode', sort=True):
+            ranking = group.dropna(subset=['pairwise_concordance']).sort_values(
+                ['pairwise_concordance', 'metric'], ascending=[False, True])
+            report.append(f'## Presentation mode {mode}')
+            if ranking.empty:
+                report.append('No participant assigned different grades to shared scored trials.')
+                continue
+            order = ranking['metric'].tolist()
+            fields = ['metric', 'pairwise_concordance', 'ci_low', 'ci_high', 'kendall_tau_b', 'spearman_rho',
+                      'ordinal_c_index', 'n_ranked_participants', 'n_common_trials']
+            report.append(_df_to_markdown(ranking[fields], max_rows=len(ranking)))
+            _rank_plot(ranking, out, mode)
+            report.append(f'![Ranking agreement](ordinal_ranking_{mode}.png)')
+            pairs = tables['ordinal_grade_pairs'].loc[tables['ordinal_grade_pairs']['mode'].eq(mode)]
+            matrix = pairs.pivot(index='metric', columns=['grade_low', 'grade_high'],
+                                 values='pairwise_concordance').reindex(index=order, columns=GRADE_PAIRS)
+            counts = pairs.groupby(['grade_low', 'grade_high'])['n_pairs'].max().reindex(GRADE_PAIRS)
+            _heatmap(matrix, counts, out, f'Agreement for each pair of human grades · {mode}',
+                     [f'{low} vs {high}' for low, high in GRADE_PAIRS], f'ordinal_grade_pairs_{mode}.png')
+            report.append(f'![Agreement by grade pair](ordinal_grade_pairs_{mode}.png)')
+            sensitivity = tables['ordinal_sensitivity'].loc[tables['ordinal_sensitivity']['mode'].eq(mode)]
+            _sensitivity_plot(sensitivity, order, out, mode)
+            report.append(f'![Sensitivity to controls and trial order](ordinal_sensitivity_{mode}.png)')
+            contrasts = tables['ordinal_contrasts'].loc[tables['ordinal_contrasts']['mode'].eq(mode)]
+            if _contrast_plot(contrasts, reference, out, mode):
+                report.append(f'![Paired differences against {reference}](ordinal_contrasts_{mode}.png)')
+            details = tables['ordinal_by_participant'].loc[tables['ordinal_by_participant']['mode'].eq(mode)]
+            if _participant_plot(details, order, out, mode):
+                report.append(f'![Agreement by participant](ordinal_participants_{mode}.png)')
+    (out / 'ordinal_report.md').write_text('\n\n'.join(report) + '\n', encoding='utf-8')

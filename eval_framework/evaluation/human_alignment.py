@@ -206,7 +206,7 @@ def calibrate_metrics(ratings, scores, metric_directions: Dict[str, bool], max_a
     return pd.DataFrame(rows), pd.DataFrame(folds), pd.concat(predictions, ignore_index=True) if predictions else pd.DataFrame()
 
 
-def agreement_and_quality(ratings, max_rating=2):
+def agreement_and_quality(ratings, max_rating=2, *, include_catch=True):
     """Report rater-level coverage, unchanged catches and pairwise weighted kappa."""
     quality, agreement = [], []
     for mode, group in ratings.groupby('presentation_mode', sort=True):
@@ -217,7 +217,8 @@ def agreement_and_quality(ratings, max_rating=2):
                             'catch_acceptable': int((catches.rating <= max_rating).sum()),
                             'median_response_seconds': float(part.rt_sec.median()),
                             **{f'rating_{r}': int((part.rating == r).sum()) for r in (1, 2, 3, 4)}})
-        pivot = group.pivot(index='trial', columns='participant_id', values='rating')
+        agreement_ratings = group if include_catch else group.loc[~group['catch_trial']]
+        pivot = agreement_ratings.pivot(index='trial', columns='participant_id', values='rating')
         for a, b in combinations(pivot.columns, 2):
             pair = pivot[[a, b]].dropna().to_numpy(dtype=int) - 1
             if not len(pair):
@@ -226,15 +227,21 @@ def agreement_and_quality(ratings, max_rating=2):
             np.add.at(observed, (pair[:, 0], pair[:, 1]), 1)
             observed /= len(pair)
             expected = np.outer(observed.sum(1), observed.sum(0))
-            weights = (np.arange(4)[:, None] - np.arange(4)[None, :]) ** 2
-            denominator = (weights * expected).sum()
-            kappa = 1 - (weights * observed).sum() / denominator if denominator else np.nan
+            steps = np.abs(np.subtract.outer(np.arange(4), np.arange(4)))
+            linear_expected = (steps * expected).sum()
+            squared = steps ** 2
+            quadratic_expected = (squared * expected).sum()
             agreement.append({'mode': mode, 'participant_a': a, 'participant_b': b,
                               'n_common_trials': len(pair), 'exact_agreement': float(np.trace(observed)),
                               'acceptable_agreement': float(((pair[:, 0] < max_rating) == (pair[:, 1] < max_rating)).mean()),
-                              'quadratic_weighted_kappa': float(kappa)})
+                              'quadratic_weighted_kappa': (1 - (squared * observed).sum() / quadratic_expected
+                                                           if quadratic_expected else np.nan),
+                              'linear_weighted_kappa': (1 - (steps * observed).sum() / linear_expected
+                                                        if linear_expected else np.nan),
+                              'n_differ_by_two_or_more': int((np.abs(pair[:, 0] - pair[:, 1]) >= 2).sum())})
     agreement_columns = ["mode", "participant_a", "participant_b", "n_common_trials", "exact_agreement",
-                         "acceptable_agreement", "quadratic_weighted_kappa"]
+                         "acceptable_agreement", "quadratic_weighted_kappa", "linear_weighted_kappa",
+                         "n_differ_by_two_or_more"]
     return pd.DataFrame(quality), pd.DataFrame(agreement, columns=agreement_columns)
 
 

@@ -1,11 +1,72 @@
 """Metric-to-metric correlation matrices and ranking agreement evaluations."""
 from __future__ import annotations
 
+from itertools import combinations
 from typing import Dict, List, Tuple
 
 import numpy as np
 import pandas as pd
 from scipy import stats
+
+
+PAIRWISE_COLUMNS = [
+    "metric_a", "metric_b", "n_shared_trials", "n_trial_pairs", "n_comparable_pairs", "n_concordant",
+    "n_discordant", "n_ties_a_only", "n_ties_b_only", "n_ties_both", "kendall_tau_b",
+    "spearman_rho", "pairwise_concordance",
+]
+DISAGREEMENT_COLUMNS = [
+    "metric_a", "metric_b", "example_rank", "trial_i", "trial_j", "a_score_i", "a_score_j", "b_score_i",
+    "b_score_j", "a_more_similar", "b_more_similar", "a_percentile_rank_gap", "b_percentile_rank_gap",
+]
+
+
+def paired_metric_agreement(scores, directions, *, examples_per_pair=3):
+    """Compare unordered metric pairs on shared finite trials, oriented to higher similarity."""
+    data = scores.set_index("trial", verify_integrity=True).sort_index()
+    raw = data.reindex(columns=list(directions)).apply(pd.to_numeric)
+    preferred = raw * pd.Series({name: 1 if higher else -1 for name, higher in directions.items()})
+    rows, examples = [], []
+    for a, b in combinations(directions, 2):
+        x, y = preferred[a].to_numpy(dtype=float), preferred[b].to_numpy(dtype=float)
+        usable = np.isfinite(x) & np.isfinite(y)
+        x, y = x[usable], y[usable]
+        left, right = np.triu_indices(len(x), k=1)
+        sx, sy = np.sign(x[left] - x[right]), np.sign(y[left] - y[right])
+        consistent = sx * sy > 0
+        inversions = sx * sy < 0
+        agree, disagree = int(consistent.sum()), int(inversions.sum())
+        a_only = int(((sx == 0) & (sy != 0)).sum())
+        b_only = int(((sy == 0) & (sx != 0)).sum())
+        both = len(left) - agree - disagree - a_only - b_only
+        comparable = len(left) - both
+        rankable = np.unique(x).size > 1 and np.unique(y).size > 1
+        rows.append({
+            "metric_a": a, "metric_b": b, "n_shared_trials": len(x), "n_trial_pairs": len(left),
+            "n_comparable_pairs": comparable, "n_concordant": agree, "n_discordant": disagree,
+            "n_ties_a_only": a_only, "n_ties_b_only": b_only, "n_ties_both": both,
+            "kendall_tau_b": stats.kendalltau(x, y, variant="b").statistic if rankable else np.nan,
+            "spearman_rho": stats.spearmanr(x, y).statistic if rankable else np.nan,
+            "pairwise_concordance": (agree + .5 * (a_only + b_only)) / comparable if comparable else np.nan,
+        })
+        if not disagree or not examples_per_pair:
+            continue
+        # Pick inversions that are large in both rankings on a unit-free scale.
+        l, r = left[inversions], right[inversions]
+        rx, ry = stats.rankdata(x), stats.rankdata(y)
+        gx, gy = np.abs(rx[l] - rx[r]) / (len(x) - 1), np.abs(ry[l] - ry[r]) / (len(y) - 1)
+        order = np.lexsort((r, l, -(gx + gy), -np.minimum(gx, gy)))[:examples_per_pair]
+        trials = data.index[usable]
+        for rank, idx in enumerate(order, 1):
+            i, j = trials[l[idx]], trials[r[idx]]
+            examples.append({
+                "metric_a": a, "metric_b": b, "example_rank": rank, "trial_i": i, "trial_j": j,
+                "a_score_i": raw.at[i, a], "a_score_j": raw.at[j, a],
+                "b_score_i": raw.at[i, b], "b_score_j": raw.at[j, b],
+                "a_more_similar": i if x[l[idx]] > x[r[idx]] else j,
+                "b_more_similar": i if y[l[idx]] > y[r[idx]] else j,
+                "a_percentile_rank_gap": gx[idx], "b_percentile_rank_gap": gy[idx],
+            })
+    return pd.DataFrame(rows, columns=PAIRWISE_COLUMNS), pd.DataFrame(examples, columns=DISAGREEMENT_COLUMNS)
 
 
 def rank_agreement(score: np.ndarray, reference_similarity: np.ndarray, k: int = 10) -> Tuple[float, float, float, float]:

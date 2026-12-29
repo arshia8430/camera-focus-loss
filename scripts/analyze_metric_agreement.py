@@ -39,6 +39,13 @@ def load_study(source):
     return scores.merge(controls, on='trial', how='inner', validate='one_to_one'), manifest
 
 
+def study_directions(manifest):
+    cfg = EvalConfig()
+    for category in ('geometric', 'image', 'perceptual', 'region'):
+        setattr(cfg.metrics, category, manifest['metric_settings'][category])
+    return {m.spec.name: m.spec.higher_is_better for m in build_selected_metrics(cfg)}
+
+
 def _matrix(pairs, names, column):
     matrix = pd.DataFrame(np.nan, index=names, columns=names)
     for (a, b), value in pairs.set_index(['metric_a', 'metric_b'])[column].items():
@@ -121,10 +128,7 @@ def main():
         scores = scores.loc[~scores['catch_trial'].astype(bool)]
     if len(scores) < 2:
         parser.error('At least two matching eligible study trials are needed')
-    cfg = EvalConfig()
-    for category in ('geometric', 'image', 'perceptual', 'region'):
-        setattr(cfg.metrics, category, manifest['metric_settings'][category])
-    directions = {m.spec.name: m.spec.higher_is_better for m in build_selected_metrics(cfg)}
+    directions = study_directions(manifest)
     if len(directions) < 2:
         parser.error('At least two study metrics are needed')
     pairs, disagreements = paired_metric_agreement(scores, directions, examples_per_pair=args.examples_per_pair)
